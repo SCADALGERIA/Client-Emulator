@@ -40,6 +40,7 @@ import secrets
 import ssl
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,27 +58,34 @@ import paho.mqtt.client as mqtt
 
 
 APP_NAME = "SCADALGERIA Client Emulator"
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0"
 
 
 # ============================================================================
-# STEP 2 OF 9 — COPIED CONFIGURATION (schema v2)
+# STEP 2 OF 9 — COPIED CONFIGURATION (provisioning schema v3)
 #
-# Two copies of the same contract are accepted:
+#   Connections → your connection → Copy firmware configuration
 #
-#   scadalgeria.direct-firmware.provisioning  v2   ("Copy firmware configuration")
-#   scadalgeria.direct-firmware.connection    v2   (full firmware manifest)
+#   {
+#     "schema": "scadalgeria.direct-firmware.provisioning", "schemaVersion": 3,
+#     "mqtt": { "host", "port", "caCertificatePem", "username",
+#               "topics": { "telemetry", "commands", "commandResults" } },
+#     "telemetryPolicy": { "sustainedBatchesPerSecond", "burstCapacity",
+#                          "maxOrdinaryFramesPerBatch", "heartbeatTimeoutSeconds" },
+#     "tags": [ { "address", "dataType", "direction" [, "sourceAddress"] } ]
+#   }
 #
-# The copied JSON is authoritative for broker, TLS trust, MQTT username,
-# topics, QoS, packet contract, telemetry policy and Tag list. The API-key
-# secret is never part of it: it is typed into the emulator separately and is
-# only used as the MQTT CONNECT password.
+# The copy holds only what a device needs. Fixed protocol constants (MQTT
+# 3.1.1, CleanSession, QoS 1, TLS 1.2+, packet v2) are implemented here. The
+# API-key secret is never part of it: it is typed into the emulator and used
+# only as the MQTT CONNECT password.
 # ============================================================================
 
 PROVISIONING_SCHEMA = "scadalgeria.direct-firmware.provisioning"
-MANIFEST_SCHEMA = "scadalgeria.direct-firmware.connection"
+PROVISIONING_SCHEMA_VERSION = 3
 SUPPORTED_DATA_TYPES = ("Float", "Integer", "Boolean", "String", "DateTime", "Json")
 SUPPORTED_DIRECTIONS = ("Input", "Output")
+MAX_TAGS = 5000
 
 
 class ConfigError(ValueError):
@@ -86,12 +94,10 @@ class ConfigError(ValueError):
 
 @dataclass
 class Tag:
-    tag_id: str
-    name: str
     address: str
-    source_address: str | None
     data_type: str
     direction: str
+    source_address: str | None = None
     # Runtime state shown in the GUI
     value: Any = None
     quality: int = 192
@@ -101,38 +107,29 @@ class Tag:
 
 @dataclass
 class EmulatorConfig:
-    schema: str
-    tenant_id: str
-    project_id: str
-    source_id: str
-    connection_id: str
-    key_id: str
     host: str
     port: int
-    transport: str
     ca_pem: str
-    verify_hostname: bool
     username: str
     topic_telemetry: str
     topic_commands: str
     topic_command_results: str
-    qos: dict
-    packet_version: int
-    max_packet_bytes: int
-    batch_schema_version: int
     sustained_batches_per_second: float
     burst_capacity: int
     max_frames_per_batch: int
-    runtime_policy: dict
+    heartbeat_timeout_seconds: int
     tags: list[Tag] = field(default_factory=list)
-    revision: str = ""
-    generated_at: str = ""
-    description: str = ""
-    enabled: bool | None = None
+    tags_by_address: dict[str, Tag] = field(default_factory=dict)
 
     @property
     def broker_url(self) -> str:
-        return f"{self.transport}://{self.host}:{self.port}"
+        return f"mqtts://{self.host}:{self.port}"
+
+    @property
+    def source_label(self) -> str:
+        """The source ID is the 4th segment of the server-authored topic scada/<t>/<p>/<source>/tags."""
+        parts = self.topic_telemetry.split("/")
+        return parts[3] if len(parts) >= 5 else self.topic_telemetry
 
 
 def _obj(value: Any, name: str) -> dict:
@@ -148,29 +145,23 @@ def _str(mapping: dict, key: str, name: str) -> str:
     return value
 
 
-def _int(mapping: dict, key: str, name: str, default: int | None = None) -> int:
-    value = mapping.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ConfigError(f"'{name}.{key}' must be an integer")
+def _positive(mapping: dict, key: str, name: str) -> int | float:
+    value = mapping.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise ConfigError(f"'{name}.{key}' must be a positive number")
     return value
 
 
-def _contains_secret(value: Any) -> bool:
-    """Defensive check mirroring the platform: a copy must never carry secrets."""
+_SECRET_KEY_SUFFIXES = ("secret", "password", "apikey", "token", "privatekey")
+
+
+def _has_secret_key(value: Any) -> bool:
+    """True when any object key looks like secret material (keys only, never values)."""
     if isinstance(value, list):
-        return any(_contains_secret(item) for item in value)
-    if not isinstance(value, dict):
-        return False
-    for key, child in value.items():
-        lowered = key.lower()
-        if lowered == "secrets":
-            if isinstance(child, dict) and child.get("apiKeySecretIncluded", False) is not False:
-                return True
-            continue
-        if lowered.endswith(("secret", "secretvalue", "privatekey", "sessionkey", "apikey", "password")):
-            return True
-        if _contains_secret(child):
-            return True
+        return any(_has_secret_key(item) for item in value)
+    if isinstance(value, dict):
+        return any(str(key).lower().endswith(_SECRET_KEY_SUFFIXES) or _has_secret_key(child)
+                   for key, child in value.items())
     return False
 
 
@@ -184,120 +175,61 @@ def parse_configuration(text: str) -> EmulatorConfig:
         raise ConfigError(f"Not valid JSON: {error.msg} (line {error.lineno}, column {error.colno})") from None
     root = _obj(root, "root")
 
-    schema = root.get("schema")
-    version = root.get("schemaVersion")
-    if schema not in (PROVISIONING_SCHEMA, MANIFEST_SCHEMA):
-        raise ConfigError(f"Unsupported schema '{schema}'. Expected '{PROVISIONING_SCHEMA}' or '{MANIFEST_SCHEMA}'.")
-    if version == 1:
+    if root.get("schema") != PROVISIONING_SCHEMA or root.get("schemaVersion") != PROVISIONING_SCHEMA_VERSION:
         raise ConfigError(
-            "This is a legacy schemaVersion 1 configuration (plain TCP + HMAC/AES envelope). "
-            "Copy the configuration again from the platform to get the current MQTTS schemaVersion 2."
+            f"Unsupported configuration (schema '{root.get('schema')}', version {root.get('schemaVersion')!r}). "
+            "Copy it again from SCADALGERIA: Connections → Copy firmware configuration (schema v3)."
         )
-    if version != 2:
-        raise ConfigError(f"Unsupported schemaVersion {version!r}; this emulator implements schemaVersion 2")
-    if _contains_secret(root):
-        raise ConfigError("The pasted JSON appears to contain secret material. Never paste API-key secrets into the configuration.")
+    if _has_secret_key(root):
+        raise ConfigError("The pasted JSON appears to contain a secret. The API-key secret must never be in the configuration.")
 
-    identity = _obj(root.get("identity"), "identity")
-    mqtt_cfg = _obj(root.get("mqtt"), "mqtt")
-    broker = _obj(mqtt_cfg.get("broker"), "mqtt.broker")
-    tls = _obj(mqtt_cfg.get("tls"), "mqtt.tls")
-    topics = _obj(mqtt_cfg.get("topics"), "mqtt.topics")
-    qos = mqtt_cfg.get("qos") if isinstance(mqtt_cfg.get("qos"), dict) else {}
-    authentication = _obj(root.get("authentication"), "authentication")
-    packet = _obj(root.get("packet"), "packet")
-    telemetry_policy = _obj(root.get("telemetryPolicy"), "telemetryPolicy")
-    runtime_policy = root.get("runtimePolicy") if isinstance(root.get("runtimePolicy"), dict) else {}
+    broker = _obj(root.get("mqtt"), "mqtt")
+    topics = _obj(broker.get("topics"), "mqtt.topics")
+    policy = _obj(root.get("telemetryPolicy"), "telemetryPolicy")
 
-    if schema == MANIFEST_SCHEMA:
-        connection = _obj(root.get("connection"), "connection")
-        source_id = _str(connection, "sourceId", "connection")
-        connection_id = _str(connection, "connectionId", "connection")
-        tag_contract = _obj(root.get("tagWireContract"), "tagWireContract")
-        batch_schema_version = _int(tag_contract, "batchSchemaVersion", "tagWireContract", 1)
-        description = connection.get("description") or ""
-        enabled = connection.get("enabled")
-        if enabled is False:
-            raise ConfigError("This Connection is disabled on the platform; enable it before connecting")
-    else:
-        source_id = _str(identity, "sourceId", "identity")
-        connection_id = _str(root, "connectionId", "root")
-        batch_schema_version = _int(root, "batchSchemaVersion", "root", 1)
-        description = ""
-        enabled = None
+    port = broker.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535 or port == 1883:
+        raise ConfigError("mqtt.port must be the MQTTS port (1–65535, never 1883)")
+    ca_pem = _str(broker, "caCertificatePem", "mqtt")
+    if "-----BEGIN CERTIFICATE-----" not in ca_pem:
+        raise ConfigError("mqtt.caCertificatePem is not a PEM certificate")
 
-    if mqtt_cfg.get("protocol") != "3.1.1" or mqtt_cfg.get("cleanSession") is not True:
-        raise ConfigError("The copied contract must require MQTT 3.1.1 with cleanSession=true")
-    transport = _str(broker, "transport", "mqtt.broker")
-    if transport != "mqtts":
-        raise ConfigError(f"Unsupported transport '{transport}'; schema v2 requires 'mqtts'")
-    port = _int(broker, "port", "mqtt.broker")
-    if not 1 <= port <= 65535:
-        raise ConfigError("mqtt.broker.port is out of range")
-    ca_pem = tls.get("caCertificatePem")
-    if not isinstance(ca_pem, str) or "BEGIN CERTIFICATE" not in ca_pem:
-        raise ConfigError("mqtt.tls.caCertificatePem is missing; the emulator needs the platform CA to verify the broker")
-    if authentication.get("scheme") != "CONNECT-Password":
-        raise ConfigError(f"Unsupported authentication scheme '{authentication.get('scheme')}'")
-    if packet.get("encoding") != "MessagePack" or packet.get("schemaVersion") != 2:
-        raise ConfigError("Unsupported packet contract; expected MessagePack packet schemaVersion 2")
-
-    tags: list[Tag] = []
-    seen: set[str] = set()
     raw_tags = root.get("tags")
-    if not isinstance(raw_tags, list):
-        raise ConfigError("'tags' must be an array")
+    if not isinstance(raw_tags, list) or len(raw_tags) > MAX_TAGS:
+        raise ConfigError(f"'tags' must be an array of at most {MAX_TAGS} tags")
+    tags: list[Tag] = []
+    by_address: dict[str, Tag] = {}
     for index, raw in enumerate(raw_tags):
         raw = _obj(raw, f"tags[{index}]")
         address = _str(raw, "address", f"tags[{index}]")
-        data_type = raw.get("dataType")
-        direction = raw.get("direction")
+        data_type, direction = raw.get("dataType"), raw.get("direction")
         if data_type not in SUPPORTED_DATA_TYPES:
             raise ConfigError(f"Tag '{address}' has unsupported dataType '{data_type}'")
         if direction not in SUPPORTED_DIRECTIONS:
             raise ConfigError(f"Tag '{address}' has unsupported direction '{direction}'")
-        if address in seen:
+        if address in by_address:
             raise ConfigError(f"Tag address '{address}' appears more than once")
-        seen.add(address)
-        tags.append(Tag(
-            tag_id=str(raw.get("tagId") or ""),
-            name=str(raw.get("name") or address),
-            address=address,
-            source_address=raw.get("sourceAddress"),
-            data_type=data_type,
-            direction=direction,
-            value=default_value(data_type),
-        ))
+        source_address = raw.get("sourceAddress")
+        tag = Tag(address=address, data_type=data_type, direction=direction,
+                  source_address=source_address if isinstance(source_address, str) else None,
+                  value=default_value(data_type))
+        tags.append(tag)
+        by_address[address] = tag
 
     return EmulatorConfig(
-        schema=f"{schema} v{version}",
-        tenant_id=_str(identity, "tenantId", "identity"),
-        project_id=_str(identity, "projectId", "identity"),
-        source_id=source_id,
-        connection_id=connection_id,
-        key_id=_str(identity, "keyId", "identity"),
-        host=_str(broker, "host", "mqtt.broker"),
+        host=_str(broker, "host", "mqtt"),
         port=port,
-        transport=transport,
         ca_pem=ca_pem,
-        verify_hostname=tls.get("verifyHostname", True) is not False,
-        username=_str(mqtt_cfg, "username", "mqtt"),
+        username=_str(broker, "username", "mqtt"),
         topic_telemetry=_str(topics, "telemetry", "mqtt.topics"),
         topic_commands=_str(topics, "commands", "mqtt.topics"),
         topic_command_results=_str(topics, "commandResults", "mqtt.topics"),
-        qos={name: int(qos.get(name, 1)) for name in ("telemetry", "commands", "commandResults")},
-        packet_version=2,
-        max_packet_bytes=_int(packet, "maximumBytes", "packet", 1048576),
-        batch_schema_version=batch_schema_version,
-        sustained_batches_per_second=float(telemetry_policy.get("sustainedBatchesPerSecond", 1)),
-        burst_capacity=int(telemetry_policy.get("burstCapacity", 1)),
-        max_frames_per_batch=int(telemetry_policy.get("maxOrdinaryFramesPerBatch", 50)),
-        runtime_policy=dict(runtime_policy),
+        sustained_batches_per_second=float(_positive(policy, "sustainedBatchesPerSecond", "telemetryPolicy")),
+        burst_capacity=int(_positive(policy, "burstCapacity", "telemetryPolicy")),
+        max_frames_per_batch=int(_positive(policy, "maxOrdinaryFramesPerBatch", "telemetryPolicy")),
+        heartbeat_timeout_seconds=int(_positive(policy, "heartbeatTimeoutSeconds", "telemetryPolicy")),
         tags=tags,
-        revision=str(root.get("configurationRevision", "")),
-        generated_at=str(root.get("generatedAtUtc", "")),
-        description=str(description),
-        enabled=enabled,
+        tags_by_address=by_address,
     )
 
 
@@ -415,61 +347,40 @@ class Simulator:
 
 
 # ============================================================================
-# STEP 4 OF 9 — DURABLE SEQUENCE STATE
+# STEP 4 OF 9 — SEQUENCE + COMMAND-RESULT CACHE (O(1), bounded, no disk I/O)
 #
-# Every packet carries a device→platform Sequence that must strictly increase
-# for the source, across reconnects and restarts. The emulator persists it per
-# (keyId, sourceId) and never goes below the current Unix time in ms, so a
-# fresh install or a second machine still moves forward.
+# Every packet carries a device→platform Sequence that must increase for the
+# whole device lifetime (the platform keeps a 64-entry window and a high-water
+# mark for 365 days). With a UTC-synchronized clock this needs no storage:
+#
+#     seq = max(lastSeq + 1, currentUnixMs)
+#
+# Command results are cached by command Id (64 entries, O(1) lookup and
+# oldest-first eviction) so a QoS-1 redelivery is answered without applying
+# the command twice.
 # ============================================================================
 
-STATE_DIR = Path.home() / ".scadalgeria-client-emulator"
-STATE_FILE = STATE_DIR / "state.json"
-MAX_CACHED_RESULTS = 128
+MAX_CACHED_RESULTS = 64
 
 
-class SequenceStore:
-    def __init__(self, key_id: str, source_id: str) -> None:
-        self.key = f"{key_id}:{source_id}"
+class SequenceAndResults:
+    def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.state = self._load()
-
-    @staticmethod
-    def _load() -> dict:
-        try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            return {}
-
-    def _save(self) -> None:
-        try:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            temporary = STATE_FILE.with_suffix(".tmp")
-            temporary.write_text(json.dumps(self.state, separators=(",", ":")), encoding="utf-8")
-            os.replace(temporary, STATE_FILE)
-        except OSError:
-            pass  # The time floor in next() still keeps Sequence moving forward.
+        self.last = 0
+        self.results: "OrderedDict[str, list]" = OrderedDict()
 
     def next(self) -> int:
         with self.lock:
-            entry = self.state.setdefault(self.key, {})
-            value = max(int(entry.get("seq", 0)) + 1, time.time_ns() // 1_000_000)
-            entry["seq"] = value
-            self._save()  # persist BEFORE use: skipping is safe, reusing is not
-            return value
+            self.last = max(self.last + 1, time.time_ns() // 1_000_000)
+            return self.last
 
     def cached_result(self, command_id: str):
-        with self.lock:
-            return self.state.get(self.key, {}).get("results", {}).get(command_id)
+        return self.results.get(command_id)
 
     def remember_result(self, command_id: str, result: list) -> None:
-        with self.lock:
-            results = self.state.setdefault(self.key, {}).setdefault("results", {})
-            results[command_id] = result
-            while len(results) > MAX_CACHED_RESULTS:
-                results.pop(next(iter(results)))
-            self._save()
+        self.results[command_id] = result
+        if len(self.results) > MAX_CACHED_RESULTS:
+            self.results.popitem(last=False)
 
 
 # ============================================================================
@@ -485,6 +396,9 @@ class SequenceStore:
 #   commandResults -> CommandResultDto  = [ CommandId, Success, Error|null, Data|null, 1 ]
 # TLS protects the transport; the identity comes from the authenticated session.
 # ============================================================================
+
+
+MAX_PACKET_BYTES = 1_048_576
 
 
 def now_ms() -> int:
@@ -552,7 +466,7 @@ def create_client_id() -> str:
 def build_tls_context(config: EmulatorConfig) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.check_hostname = config.verify_hostname
+    context.check_hostname = True
     context.verify_mode = ssl.CERT_REQUIRED
     try:
         context.load_verify_locations(cadata=config.ca_pem)
@@ -577,7 +491,8 @@ class DeviceSession:
         self.config = config
         self.events = events
         self.client_id = create_client_id()
-        self.sequence = SequenceStore(config.key_id, config.source_id)
+        self.sequence = SequenceAndResults()
+        self.last_telemetry = 0.0  # monotonic time of the last accepted telemetry publish
         self.bucket = TokenBucket(config.sustained_batches_per_second, config.burst_capacity)
         self.ready = threading.Event()
         self.command_mid: int | None = None
@@ -648,7 +563,7 @@ class DeviceSession:
                 self.emit("status", "error", f"CONNECT rejected: {hint}; retrying with backoff")
             return
         self.emit("status", "connected", "TLS + MQTT CONNECT accepted; subscribing to commands")
-        result, self.command_mid = client.subscribe(self.config.topic_commands, qos=self.config.qos["commands"])
+        result, self.command_mid = client.subscribe(self.config.topic_commands, qos=1)
         if result != mqtt.MQTT_ERR_SUCCESS:
             self.emit("log", "error", f"Command subscription failed locally ({result})")
 
@@ -691,14 +606,26 @@ class DeviceSession:
                     f"Telemetry rate limit reached ({self.config.sustained_batches_per_second:g} batch/s, "
                     f"burst {self.config.burst_capacity}); {len(tags) - start} frame(s) not sent"
                 )
-            batch = [[build_tag_frame(tag) for tag in chunk], None, self.config.batch_schema_version]
-            self._publish(self.config.topic_telemetry, batch, self.config.qos["telemetry"])
+            batch = [[build_tag_frame(tag) for tag in chunk], None, 1]
+            self._publish(self.config.topic_telemetry, batch)
+            self.last_telemetry = time.monotonic()
             sent += 1
         return sent
 
-    def _publish(self, topic: str, body: list, qos: int) -> None:
-        payload = encode_packet(body, self.sequence.next(), self.config.max_packet_bytes)
-        info = self.client.publish(topic, payload, qos=qos, retain=False)
+    def heartbeat_if_due(self) -> bool:
+        """Keep the connection online: an empty batch is valid liveness telemetry."""
+        interval = self.config.heartbeat_timeout_seconds / 2
+        if not self.ready.is_set() or time.monotonic() - self.last_telemetry < interval:
+            return False
+        if not self.bucket.try_take():
+            return False
+        self._publish(self.config.topic_telemetry, [[], None, 1])
+        self.last_telemetry = time.monotonic()
+        return True
+
+    def _publish(self, topic: str, body: list) -> None:
+        payload = encode_packet(body, self.sequence.next(), MAX_PACKET_BYTES)
+        info = self.client.publish(topic, payload, qos=1, retain=False)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             raise RuntimeError(f"MQTT publish failed locally ({mqtt.error_string(info.rc)})")
 
@@ -711,7 +638,7 @@ class DeviceSession:
     # ========================================================================
 
     def _handle_command(self, payload: bytes) -> None:
-        _seq, _ts, command = decode_packet(payload, self.config.max_packet_bytes)
+        _seq, _ts, command = decode_packet(payload, MAX_PACKET_BYTES)
         if not isinstance(command, list) or not command or not isinstance(command[0], str) or not command[0]:
             raise ValueError("CommandDto without a valid Id")
         command_id = command[0]
@@ -719,7 +646,7 @@ class DeviceSession:
         cached = self.sequence.cached_result(command_id)
         if cached is not None:
             self.emit("log", "info", f"Redelivered command {command_id}; re-sending cached result")
-            self._publish(self.config.topic_command_results, cached, self.config.qos["commandResults"])
+            self._publish(self.config.topic_command_results, cached)
             return
 
         address = command[1] if len(command) > 1 else None
@@ -734,7 +661,7 @@ class DeviceSession:
             outcome = f"rejected: {error}"
 
         self.sequence.remember_result(command_id, result)
-        self._publish(self.config.topic_command_results, result, self.config.qos["commandResults"])
+        self._publish(self.config.topic_command_results, result)
         self.emit("command", command_id, address, raw_value, result[1], outcome, applied)
 
     def _validate_command(self, command: list) -> Any:
@@ -747,7 +674,7 @@ class DeviceSession:
             raise ValueError("Command expired")
         if requires_confirmation is True and confirmed is not True:
             raise ValueError("Command requires operator confirmation")
-        tag = next((t for t in self.config.tags if t.address == address), None)
+        tag = self.config.tags_by_address.get(address) if isinstance(address, str) else None
         if tag is None:
             raise ValueError(f"Unknown tag address '{address}'")
         if tag.direction != "Output":
@@ -790,6 +717,7 @@ class EmulatorApp:
         self._build_ui()
         self._show_hint()
         root.after(100, self._drain_events)
+        root.after(1000, self._heartbeat_tick)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # -- layout --------------------------------------------------------------
@@ -869,15 +797,15 @@ class EmulatorApp:
 
         body = ttk.Frame(frame)
         body.pack(fill="both", expand=True, pady=6)
-        columns = ("name", "address", "type", "direction", "value", "quality", "updated", "info")
+        columns = ("address", "binding", "type", "direction", "value", "quality", "updated", "info")
         self.tag_tree = ttk.Treeview(body, columns=columns, show="headings", selectmode="extended")
         for column, title, width in (
-            ("name", "Name", 110), ("address", "Address", 95), ("type", "Type", 64),
+            ("address", "Address", 120), ("binding", "Binding", 80), ("type", "Type", 64),
             ("direction", "Direction", 70), ("value", "Value", 90), ("quality", "Quality", 64),
             ("updated", "Updated", 68), ("info", "Last event", 110),
         ):
             self.tag_tree.heading(column, text=title)
-            self.tag_tree.column(column, width=width, stretch=column in ("name", "address", "value", "info"))
+            self.tag_tree.column(column, width=width, stretch=column in ("address", "value", "info"))
         self.tag_tree.tag_configure("Output", background="#eef2ff")
         scroll = ttk.Scrollbar(body, orient="vertical", command=self.tag_tree.yview)
         self.tag_tree.configure(yscrollcommand=scroll.set)
@@ -993,35 +921,27 @@ class EmulatorApp:
         self._populate_summary(config)
         self._refresh_tags()
         inputs = sum(1 for t in config.tags if t.direction == "Input")
-        self._set_status("idle", f"Loaded '{config.source_id}' — {len(config.tags)} tag(s) "
+        self._set_status("idle", f"Loaded '{config.source_label}' — {len(config.tags)} tag(s) "
                                  f"({inputs} input, {len(config.tags) - inputs} output). Enter the API key and Connect.")
-        self.log("ok", f"Configuration loaded: {config.schema}, broker {config.broker_url}, {len(config.tags)} tag(s)")
+        self.log("ok", f"Configuration loaded: broker {config.broker_url}, {len(config.tags)} tag(s)")
 
     def _populate_summary(self, config: EmulatorConfig | None) -> None:
         self.summary.delete(*self.summary.get_children())
         if config is None:
             return
         rows = [
-            ("Schema", config.schema),
             ("Broker", config.broker_url),
-            ("TLS", f"TLS 1.2+, CA from copy, hostname check {'on' if config.verify_hostname else 'off'}"),
-            ("Source ID", config.source_id),
-            ("Connection ID", config.connection_id),
-            ("Tenant / Project", f"{config.tenant_id} / {config.project_id}"),
-            ("API key ID", config.key_id),
+            ("TLS", "TLS 1.2+, copied CA, hostname verified"),
+            ("Source", config.source_label),
             ("MQTT username", config.username),
             ("Telemetry topic", config.topic_telemetry),
             ("Commands topic", config.topic_commands),
             ("Results topic", config.topic_command_results),
             ("Telemetry policy", f"{config.sustained_batches_per_second:g} batch/s, burst {config.burst_capacity}, "
                                  f"≤{config.max_frames_per_batch} frames/batch"),
+            ("Heartbeat", f"offline after {config.heartbeat_timeout_seconds} s without telemetry; "
+                          f"emulator keeps alive every {config.heartbeat_timeout_seconds / 2:g} s"),
         ]
-        if config.runtime_policy:
-            rows.append(("Runtime policy", ", ".join(f"{k}={v}" for k, v in config.runtime_policy.items())))
-        if config.revision:
-            rows.append(("Revision", config.revision))
-        if config.generated_at:
-            rows.append(("Generated", config.generated_at))
         for label, value in rows:
             self.summary.insert("", "end", text=label, values=(value,))
 
@@ -1040,7 +960,7 @@ class EmulatorApp:
         for tag in self.config.tags:
             if direction != "All" and tag.direction != direction:
                 continue
-            if needle and needle not in tag.name.lower() and needle not in tag.address.lower():
+            if needle and needle not in tag.address.lower() and needle not in (tag.source_address or "").lower():
                 continue
             iid = self.tag_tree.insert("", "end", values=self._tag_row(tag), tags=(tag.direction,))
             self.tags_by_iid[iid] = tag
@@ -1051,7 +971,7 @@ class EmulatorApp:
 
     @staticmethod
     def _tag_row(tag: Tag) -> tuple:
-        return (tag.name, tag.address, tag.data_type, tag.direction, display_value(tag),
+        return (tag.address, tag.source_address or "", tag.data_type, tag.direction, display_value(tag),
                 QUALITY_NAMES.get(tag.quality, tag.quality), tag.last_update, tag.last_info)
 
     def _update_tag_rows(self, tags: list[Tag]) -> None:
@@ -1147,7 +1067,7 @@ class EmulatorApp:
                 return
         api_key = self.api_key.get().strip()
         if not api_key:
-            messagebox.showwarning(APP_NAME, "Enter the API-key secret for key ID\n" + self.config.key_id)
+            messagebox.showwarning(APP_NAME, "Enter the API-key secret of the key bound to this connection")
             return
         try:
             self.session = DeviceSession(self.config, api_key, self.events)
@@ -1207,6 +1127,15 @@ class EmulatorApp:
             pass
         self.root.after(100, self._drain_events)
 
+    def _heartbeat_tick(self) -> None:
+        if self.session is not None:
+            try:
+                if self.session.heartbeat_if_due():
+                    self.log("info", "Heartbeat sent (empty telemetry batch keeps the connection online)")
+            except Exception as error:
+                self.log("error", f"Heartbeat failed: {error}")
+        self.root.after(1000, self._heartbeat_tick)
+
     def _on_command(self, command_id, address, raw_value, success, outcome, applied) -> None:
         stamp = time.strftime("%H:%M:%S")
         self.command_tree.insert("", 0, values=(stamp, command_id, address, repr(raw_value), outcome),
@@ -1214,7 +1143,7 @@ class EmulatorApp:
         self.log("ok" if success else "error", f"Command {command_id} on {address}: {outcome}")
         if not success or self.config is None:
             return
-        tag = next((t for t in self.config.tags if t.address == address), None)
+        tag = self.config.tags_by_address.get(address)
         if tag is None:
             return
         tag.value, tag.quality, tag.last_update, tag.last_info = applied, QUALITY_GOOD, stamp, "command applied"
@@ -1251,11 +1180,39 @@ class EmulatorApp:
 # ============================================================================
 
 
+def _enable_windows_dpi_awareness() -> None:
+    """Crisp text on high-DPI Windows displays; a no-op elsewhere."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
 def main() -> None:
+    import sys
     if tk is None:
-        raise SystemExit("Tkinter is not available in this Python. On Debian/Ubuntu: sudo apt install python3-tk")
-    root = tk.Tk()
-    EmulatorApp(root)
+        raise SystemExit("Tkinter is not available in this Python. Start the emulator with run.sh / run.bat "
+                         "(they use a uv-managed Python that includes Tkinter).")
+    _enable_windows_dpi_awareness()
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        raise SystemExit(f"Cannot open a window: {error}. Run the emulator from a desktop session.") from None
+    app = EmulatorApp(root)
+    if "--smoke-test" in sys.argv:
+        # Used by the install check: build the whole UI, load a configuration if given, then exit.
+        config_arg = next((a for a in sys.argv[1:] if a.endswith(".json")), None)
+        if config_arg:
+            app._set_config_text(Path(config_arg).read_text(encoding="utf-8"))
+        root.update()
+        ok = config_arg is None or app.config is not None
+        print(f"{APP_NAME} {APP_VERSION}: smoke test {'passed' if ok else 'FAILED'} "
+              f"(Python {sys.version.split()[0]}, Tk {root.tk.call('info', 'patchlevel')})")
+        root.destroy()
+        raise SystemExit(0 if ok else 1)
     root.mainloop()
 
 
