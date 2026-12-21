@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.pytest_cache/
 *.json.local
-scadalgeria-firmware.json
+# Firmware configuration files contain the device API key: never commit them.
+scadalgeria-firmware*.json
 scadalgeria-connection.json

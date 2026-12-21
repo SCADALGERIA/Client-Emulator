@@ -1,6 +1,6 @@
 [project]
 name = "scadalgeria-client-emulator"
-version = "2.0.0"
+version = "3.0.0"
 description = "Desktop Direct Firmware client emulator for SCADALGERIA (MQTTS 3.1.1 + MessagePack packet v2)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -9,6 +9,17 @@ dependencies = [
     "paho-mqtt>=2.1,<3",
     "msgpack>=1.0,<2",
 ]
+
+[dependency-groups]
+# Only for the unit tests: uv run --group test pytest
+# (not a "dev" group, so the launchers never download it).
+test = [
+    "pytest>=8,<10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
 
 [tool.uv]
 # Not a library: uv only manages the environment and runs the script.
