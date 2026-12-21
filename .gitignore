@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.json.local
+scadalgeria-firmware.json
+scadalgeria-connection.json
