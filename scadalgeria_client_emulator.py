@@ -99,6 +99,7 @@ class Tag:
     value: Any = None
     quality: int = 192
     override: Any = None          # Output only: value applied instead of the commanded one
+    held: bool = False            # Input only: set by hand, so the simulator leaves it alone
     last_update: str = ""
     last_info: str = ""
 
@@ -251,7 +252,10 @@ def parse_configuration(text: str) -> EmulatorConfig:
 QUALITY_GOOD, QUALITY_UNCERTAIN, QUALITY_BAD = 192, 64, 0
 QUALITY_NAMES = {QUALITY_GOOD: "Good", QUALITY_UNCERTAIN: "Uncertain", QUALITY_BAD: "Bad"}
 QUALITY_BY_NAME = {name: code for code, name in QUALITY_NAMES.items()}
-MAX_SAFE_INTEGER = 2 ** 53  # ValNum is a double: larger integers lose precision
+# SCADALGERIA's own limits. One value outside them makes it discard the whole batch.
+MAX_SAFE_INTEGER = 2 ** 53 - 1  # ValNum is a double: larger integers lose precision
+MAX_TEXT = 8_192                # characters in a String, or in any text inside a Json value
+MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES = 65_536, 32, 4_096
 
 
 def utc_now_iso() -> str:
@@ -263,6 +267,55 @@ def default_value(data_type: str) -> Any:
         "Float": 0.0, "Integer": 0, "Boolean": False, "String": "",
         "DateTime": utc_now_iso(), "Json": "{}",
     }[data_type]
+
+
+def _number(raw: Any, message: str) -> float:
+    try:
+        return float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(message) from None
+
+
+def _text_length(text: str) -> int:
+    """Characters as SCADALGERIA counts them (UTF-16 units: an emoji counts as two)."""
+    return len(text) + sum(ord(char) > 0xFFFF for char in text)
+
+
+def _unique_object(pairs: list) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Json must not repeat a property name")
+    return result
+
+
+def _check_json(text: str) -> None:
+    """The Json rules of SCADALGERIA: an object or array, unique names, finite numbers, bounded size."""
+    if len(text.encode("utf-8", "replace")) > MAX_JSON_BYTES:
+        raise ValueError(f"Json is limited to {MAX_JSON_BYTES} bytes")
+    try:
+        root = json.loads(text, object_pairs_hook=_unique_object)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Json must be valid JSON text ({error.msg})") from None
+    except RecursionError:
+        raise ValueError(f"Json is limited to {MAX_JSON_DEPTH} levels") from None
+    if not isinstance(root, (dict, list)):
+        raise ValueError('Json expects an object or array, for example {"mode":"auto"}')
+    nodes, pending = 0, [(root, 1)]
+    while pending:
+        item, depth = pending.pop()
+        nodes += 1
+        if nodes > MAX_JSON_NODES:
+            raise ValueError(f"Json is limited to {MAX_JSON_NODES} values")
+        if isinstance(item, (dict, list)):
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError(f"Json is limited to {MAX_JSON_DEPTH} levels")
+            children = item.values() if isinstance(item, dict) else item
+            pending.extend((child, depth + 1) for child in children)
+        elif isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("Json numbers must be finite")
+        for name in (item if isinstance(item, dict) else [item]):
+            if isinstance(name, str) and _text_length(name) > MAX_TEXT:
+                raise ValueError(f"Text inside Json is limited to {MAX_TEXT} characters")
 
 
 def coerce_value(data_type: str, raw: Any) -> Any:
@@ -279,36 +332,36 @@ def coerce_value(data_type: str, raw: Any) -> Any:
             return False
         raise ValueError("Boolean accepts true/false or 1/0")
     if data_type == "Integer":
-        if isinstance(raw, bool):
-            raise ValueError("Integer expects a whole number")
-        number = float(str(raw).strip()) if isinstance(raw, str) else float(raw)
+        message = f"Integer expects a whole number between -{MAX_SAFE_INTEGER} and {MAX_SAFE_INTEGER}"
+        number = math.nan if isinstance(raw, bool) else _number(raw, message)
         if not math.isfinite(number) or number != int(number) or abs(number) > MAX_SAFE_INTEGER:
-            raise ValueError(f"Integer expects a whole number between -{MAX_SAFE_INTEGER} and {MAX_SAFE_INTEGER}")
+            raise ValueError(message)
         return int(number)
     if data_type == "Float":
-        if isinstance(raw, bool):
-            raise ValueError("Float expects a number")
-        number = float(str(raw).strip()) if isinstance(raw, str) else float(raw)
+        message = "Float expects a number with a decimal point, for example 42.5"
+        number = math.nan if isinstance(raw, bool) else _number(raw, message)
         if not math.isfinite(number):
-            raise ValueError("Float must be a finite number")
+            raise ValueError(message)
         return number
     if data_type == "DateTime":
         if isinstance(raw, datetime):
             stamp = raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
         else:
-            stamp = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+            try:
+                stamp = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+            except ValueError:
+                raise ValueError("DateTime expects ISO-8601, for example 2026-12-21T10:00:00Z") from None
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=timezone.utc)
         return stamp.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     if data_type == "Json":
         text = raw if isinstance(raw, str) else json.dumps(raw, separators=(",", ":"))
-        try:
-            json.loads(text)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"Json must be valid JSON text ({error.msg})") from None
+        _check_json(text)
         return text
     if not isinstance(raw, str):
         raise ValueError("String expects text")
+    if _text_length(raw) > MAX_TEXT:
+        raise ValueError(f"String is limited to {MAX_TEXT} characters")
     return raw
 
 
@@ -452,7 +505,13 @@ class RateLimited(RuntimeError):
 
 
 class TokenBucket:
-    """Client-side respect for telemetryPolicy (sustained rate + burst)."""
+    """Client-side respect for telemetryPolicy (sustained rate + burst).
+
+    SCADALGERIA acknowledges a batch over the limit but discards it, so its bucket must never be
+    emptier than this one. Network delays vary: the refill therefore starts MARGIN seconds late.
+    """
+
+    MARGIN = 0.25
 
     def __init__(self, rate: float, burst: int) -> None:
         self.rate = max(rate, 0.01)
@@ -464,16 +523,22 @@ class TokenBucket:
     def try_take(self) -> bool:
         with self.lock:
             current = time.monotonic()
-            self.tokens = min(self.capacity, self.tokens + (current - self.updated) * self.rate)
-            self.updated = current
-            if self.tokens >= 1:
-                self.tokens -= 1
-                return True
-            return False
+            self.tokens = self._level(current)
+            full = self.tokens >= self.capacity
+            self.updated = max(self.updated, current)
+            if self.tokens < 1:
+                return False
+            self.tokens -= 1
+            if full:
+                self.updated = current + self.MARGIN
+            return True
+
+    def _level(self, current: float) -> float:
+        return min(self.capacity, self.tokens + max(0.0, current - self.updated) * self.rate)
 
     def available(self) -> float:
         with self.lock:
-            return min(self.capacity, self.tokens + (time.monotonic() - self.updated) * self.rate)
+            return self._level(time.monotonic())
 
 
 # ============================================================================
@@ -798,6 +863,9 @@ class DeviceSession:
             self.metrics.connection_losses += 1
             self.lost_reason = ("Connection closed by SCADALGERIA or the network (another client may be using "
                                 "this connection, or a packet broke a protocol rule)")
+        elif self.state == State.SUBSCRIBING:
+            self.lost_reason = ("Connection closed while subscribing to commands: check that the API key has the "
+                                "'Read commands' scope for this connection")
         else:
             self.lost_reason = f"Connection closed during setup ({reason_code})"
 
@@ -992,7 +1060,8 @@ class DeviceSession:
 CONFIG_FILE_PATTERN = "scadalgeria-firmware*.json"
 LOG_MAX_LINES = 2000
 COMMAND_ROWS_MAX = 500
-MUTED = "#4b5563"
+MUTED, ERROR = "#4b5563", "#b91c1c"
+MIN_PERIOD, MAX_PERIOD = 0.2, 3600.0  # auto-publish, seconds
 OUTCOME_COLORS = {APPLIED: "#047857", OVERRIDDEN: "#047857", REFUSED: "#b45309", INVALID: "#b91c1c",
                   IGNORED: "#6b7280", REDELIVERED: "#1d4ed8", DROPPED: "#b91c1c"}
 VALUE_HINTS = {
@@ -1003,6 +1072,11 @@ VALUE_HINTS = {
     "DateTime": "ISO-8601 UTC, for example 2026-12-21T10:00:00.000Z",
     "Json": 'Valid JSON, for example {"mode":"auto"}',
 }
+SEND_HINTS = {
+    "Boolean": "Click true, false or Toggle: the new value is sent at once.",
+    "Json": "Click outside the field to send the new value.",
+}
+SEND_HINT = "Press Enter or click outside the field to send the new value."
 START_HINT = ("Load the firmware configuration file: in SCADALGERIA open Connections, select your connection, "
               "click Copy firmware configuration, then Download JSON. The emulator picks up the newest "
               "scadalgeria-firmware*.json in your Downloads folder when it starts, or use Open JSON… or Paste.")
@@ -1028,6 +1102,21 @@ def find_configuration_files(argv: list[str]) -> list[Path]:
             continue
     found.sort(key=lambda item: item[0], reverse=True)
     return [path for _mtime, path in found[:20]]
+
+
+def parse_period(text: str) -> float | None:
+    """The auto-publish period in seconds, or None while the field holds no valid number."""
+    try:
+        period = float(text)
+    except ValueError:
+        return None
+    return period if MIN_PERIOD <= period <= MAX_PERIOD else None
+
+
+def fastest_period(config: EmulatorConfig, count: int) -> float:
+    """The shortest period at which the telemetry policy lets `count` values through every time."""
+    batches = math.ceil(count / config.max_frames_per_batch)
+    return max(MIN_PERIOD, math.ceil(batches / config.sustained_batches_per_second * 10) / 10)
 
 
 def _fmt_ms(value: float | None) -> str:
@@ -1065,18 +1154,26 @@ def _fmt_duration(seconds: float) -> str:
 
 
 class ValueEditor:
-    """One editor per data type; only the one for the selected tag is shown."""
+    """One editor per data type; only the one for the selected tag is shown.
 
-    def __init__(self, parent, on_submit) -> None:
+    on_submit: the user finished a value (Enter, or a click on true, false, Toggle, Now or Format).
+    on_leave:  the user left a text field.
+    """
+
+    def __init__(self, parent, on_submit, on_leave) -> None:
         self.frame = ttk.Frame(parent)
+        self.on_submit = on_submit
         self.data_type: str | None = None
+        self.loaded = ""  # the text last shown for the tag; anything else is an edit
         self.text_var = tk.StringVar()
         self.bool_var = tk.StringVar(value="0")
         self.widgets: dict[str, Any] = {}
 
         boolean = ttk.Frame(self.frame)
-        ttk.Radiobutton(boolean, text="true", value="1", variable=self.bool_var).pack(side="left")
-        ttk.Radiobutton(boolean, text="false", value="0", variable=self.bool_var).pack(side="left", padx=(10, 0))
+        ttk.Radiobutton(boolean, text="true", value="1", variable=self.bool_var,
+                        command=on_submit).pack(side="left")
+        ttk.Radiobutton(boolean, text="false", value="0", variable=self.bool_var,
+                        command=on_submit).pack(side="left", padx=(10, 0))
         ttk.Button(boolean, text="Toggle", command=self._toggle).pack(side="left", padx=(14, 0))
         self.widgets["Boolean"] = boolean
 
@@ -1087,19 +1184,26 @@ class ValueEditor:
         self.widgets["String"] = ttk.Entry(self.frame, textvariable=self.text_var, width=40)
 
         stamp = ttk.Frame(self.frame)
-        ttk.Entry(stamp, textvariable=self.text_var, width=30).pack(side="left")
-        ttk.Button(stamp, text="Now", command=lambda: self.text_var.set(utc_now_iso())).pack(side="left", padx=(6, 0))
+        stamp_entry = ttk.Entry(stamp, textvariable=self.text_var, width=30)
+        stamp_entry.pack(side="left")
+        ttk.Button(stamp, text="Now", command=self._now).pack(side="left", padx=(6, 0))
         self.widgets["DateTime"] = stamp
 
         json_frame = ttk.Frame(self.frame)
-        self.json_text = tk.Text(json_frame, height=3, width=44, wrap="word", font=("TkFixedFont", 9), undo=True)
+        self.json_text = tk.Text(json_frame, height=3, width=26, wrap="word", font=("TkFixedFont", 9), undo=True)
         self.json_text.pack(side="left", fill="x", expand=True)
         ttk.Button(json_frame, text="Format", command=self._format_json).pack(side="left", padx=(6, 0), anchor="n")
         self.widgets["Json"] = json_frame
 
-        for name in ("Integer", "Float", "String"):
-            self.widgets[name].bind("<Return>", lambda _e: on_submit())
-        stamp.winfo_children()[0].bind("<Return>", lambda _e: on_submit())
+        # The widget the user types in, per data type (Boolean has none).
+        self.fields = {"Integer": self.widgets["Integer"], "Float": self.widgets["Float"],
+                       "String": self.widgets["String"], "DateTime": stamp_entry, "Json": self.json_text}
+        for data_type, widget in self.fields.items():
+            if data_type != "Json":  # there, Enter starts a new line
+                widget.bind("<Return>", lambda _e: on_submit())
+                widget.bind("<KP_Enter>", lambda _e: on_submit())
+            widget.bind("<FocusOut>", lambda _e: on_leave())
+            widget.bind("<Escape>", lambda _e: self._show(self.loaded))
         self.hint = ttk.Label(self.frame, text="", foreground=MUTED)
         self.empty = ttk.Label(self.frame, text="—", foreground=MUTED)
         self.empty.grid(row=0, column=0, sticky="w")
@@ -1115,14 +1219,16 @@ class ValueEditor:
         if data_type is None:
             self.empty.grid(row=0, column=0, sticky="w")
             return
-        self.widgets[data_type].grid(row=0, column=0, sticky="we")
+        self.widgets[data_type].grid(row=0, column=0, sticky="w")
         self.hint.configure(text=VALUE_HINTS[data_type])
         self.hint.grid(row=1, column=0, sticky="w")
 
     def set_value(self, value: Any) -> None:
-        if self.data_type is None:
-            return
-        text = editor_text(self.data_type, value)
+        if self.data_type is not None:
+            self.loaded = editor_text(self.data_type, value)
+            self._show(self.loaded)
+
+    def _show(self, text: str) -> None:
         if self.data_type == "Boolean":
             self.bool_var.set(text or "0")
         elif self.data_type == "Json":
@@ -1130,33 +1236,47 @@ class ValueEditor:
             self.json_text.insert("1.0", text)
         else:
             self.text_var.set(text)
+        self.hint.configure(text=VALUE_HINTS[self.data_type], foreground=MUTED)
+
+    def _text(self) -> str:
+        if self.data_type == "Boolean":
+            return self.bool_var.get()
+        return self.json_text.get("1.0", "end-1c") if self.data_type == "Json" else self.text_var.get()
+
+    def edited(self) -> bool:
+        return self.data_type is not None and self._text() != self.loaded
+
+    def in_use(self) -> bool:
+        """True while the user is typing: a live value must not replace the text."""
+        field = self.fields.get(self.data_type)
+        # Not focus_get(): it fails while the list of a combobox is open.
+        return self.edited() or (field is not None and str(field.tk.call("focus")) == str(field))
+
+    def show_error(self, text: str) -> None:
+        self.hint.configure(text=text, foreground=ERROR)
 
     def get(self) -> Any:
         """The typed value, coerced to the current data type (raises ValueError)."""
         if self.data_type is None:
             raise ValueError("Select a tag first")
-        if self.data_type == "Boolean":
-            raw = self.bool_var.get()
-        elif self.data_type == "Json":
-            raw = self.json_text.get("1.0", "end-1c")
-        else:
-            raw = self.text_var.get()
-        try:
-            return coerce_value(self.data_type, raw)
-        except (ValueError, TypeError) as error:
-            raise ValueError(f"Invalid {self.data_type}: {error}") from None
+        return coerce_value(self.data_type, self._text())
 
     def _toggle(self) -> None:
         self.bool_var.set("0" if self.bool_var.get() == "1" else "1")
+        self.on_submit()
+
+    def _now(self) -> None:
+        self.text_var.set(utc_now_iso())
+        self.on_submit()
 
     def _format_json(self) -> None:
         try:
-            parsed = json.loads(self.json_text.get("1.0", "end-1c"))
+            parsed = json.loads(self._text())
         except json.JSONDecodeError as error:
-            messagebox.showerror(APP_NAME, f"Invalid JSON: {error.msg} (line {error.lineno})")
+            self.show_error(f"Json must be valid JSON text ({error.msg}, line {error.lineno})")
             return
-        self.json_text.delete("1.0", "end")
-        self.json_text.insert("1.0", json.dumps(parsed, separators=(",", ":"), ensure_ascii=False))
+        self._show(json.dumps(parsed, separators=(",", ":"), ensure_ascii=False))
+        self.on_submit()
 
 
 class EmulatorApp:
@@ -1167,6 +1287,8 @@ class EmulatorApp:
         self.config_origin = ""
         self.config_path: Path | None = None
         self.inputs: list[Tag] = []
+        self.edit_tags: list[Tag] = []  # the tags the value editor is showing
+        self.waiting: dict[str, Tag] = {}  # held back by the telemetry policy; sent as soon as it allows
         self.session: DeviceSession | None = None
         self.simulator = Simulator()
         self.auto_job: str | None = None
@@ -1177,6 +1299,7 @@ class EmulatorApp:
         self.command_iids: list[str] = []
         self.last_rate_log = 0.0
         self.state = State.NO_CONFIG
+        self.state_detail = ""
 
         root.title(f"{APP_NAME} {APP_VERSION}")
         root.geometry("1400x860")
@@ -1188,6 +1311,8 @@ class EmulatorApp:
         root.after(250, self._refresh_metrics)
         root.after(1000, self._heartbeat_tick)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # A click anywhere outside a field leaves it, which sends the value typed there.
+        root.bind_all("<Button-1>", self._leave_field, add="+")
 
     # -- layout --------------------------------------------------------------
 
@@ -1228,7 +1353,7 @@ class EmulatorApp:
         paned.add(left, weight=2)
         ttk.Label(left, text="Configuration", style="Header.TLabel").pack(anchor="w")
         self.summary = ttk.Treeview(left, columns=("value",), show="tree", height=9, selectmode="none")
-        self.summary.column("#0", width=130, stretch=False)
+        self.summary.column("#0", width=145, stretch=False)
         self.summary.column("value", width=340)
         self.summary.pack(fill="x", pady=(4, 10))
         ttk.Label(left, text="Live metrics", style="Header.TLabel").pack(anchor="w")
@@ -1269,7 +1394,6 @@ class EmulatorApp:
         self.tag_count.pack(side="right")
 
         body = ttk.Frame(frame)
-        body.pack(fill="both", expand=True, pady=6)
         columns = ("address", "binding", "type", "direction", "value", "quality", "override", "updated", "info")
         self.tag_tree = ttk.Treeview(body, columns=columns, show="headings", selectmode="extended")
         for column, title, width in (
@@ -1278,7 +1402,8 @@ class EmulatorApp:
             ("override", "Override", 76), ("updated", "Updated", 76), ("info", "Last event", 120),
         ):
             self.tag_tree.heading(column, text=title)
-            self.tag_tree.column(column, width=width, minwidth=60, stretch=column in ("address", "value", "info"))
+            self.tag_tree.column(column, width=width, minwidth=100 if column == "address" else 60,
+                                 stretch=column in ("address", "value", "info"))
         self.tag_tree.tag_configure("Output", background="#eef2ff")
         scroll = ttk.Scrollbar(body, orient="vertical", command=self.tag_tree.yview)
         self.tag_tree.configure(yscrollcommand=scroll.set)
@@ -1287,22 +1412,23 @@ class EmulatorApp:
         self.tag_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_tag_selected())
 
         editor = ttk.LabelFrame(frame, text="Selected tag", padding=8)
-        editor.pack(fill="x")
         self.selection_label = ttk.Label(editor, text="Select a tag to set its value.", foreground=MUTED)
         self.selection_label.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
         ttk.Label(editor, text="Value:").grid(row=1, column=0, sticky="nw", pady=(3, 0))
-        self.value_editor = ValueEditor(editor, self._primary_action)
+        self.value_editor = ValueEditor(editor, self._submit_edit, self._leave_edit)
         self.value_editor.frame.grid(row=1, column=1, sticky="we", padx=6)
         ttk.Label(editor, text="Quality:").grid(row=1, column=2, sticky="nw", pady=(3, 0))
         self.quality_var = tk.StringVar(value="Good")
-        ttk.Combobox(editor, textvariable=self.quality_var, values=tuple(QUALITY_BY_NAME),
-                     state="readonly", width=10).grid(row=1, column=3, sticky="nw", padx=6)
+        quality = ttk.Combobox(editor, textvariable=self.quality_var, values=tuple(QUALITY_BY_NAME),
+                               state="readonly", width=10)
+        quality.grid(row=1, column=3, sticky="nw", padx=6)
+        quality.bind("<<ComboboxSelected>>", lambda _e: self._quality_changed())
         editor.columnconfigure(1, weight=1)
 
         actions = ttk.Frame(editor)
         actions.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        self.publish_btn = ttk.Button(actions, text="Publish", command=self._publish_selected)
-        self.report_btn = ttk.Button(actions, text="Report output value", command=self._report_selected_outputs)
+        self.publish_btn = ttk.Button(actions, text="Publish again", command=self._publish_again)
+        self.report_btn = ttk.Button(actions, text="Report output value", command=self._send_edit)
         self.override_btn = ttk.Button(actions, text="Set override", command=self._set_override)
         self.clear_override_btn = ttk.Button(actions, text="Clear override", command=self._clear_override)
         for button in (self.publish_btn, self.report_btn, self.override_btn, self.clear_override_btn):
@@ -1311,19 +1437,32 @@ class EmulatorApp:
         self.action_hint.grid(row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         auto = ttk.LabelFrame(frame, text="All inputs", padding=8)
-        auto.pack(fill="x", pady=(6, 0))
-        ttk.Button(auto, text="Publish all inputs", command=self._publish_all_inputs).pack(side="left")
+        # Packed from the bottom up, so a small window shortens the list, never the controls.
+        auto.pack(side="bottom", fill="x", pady=(6, 0))
+        editor.pack(side="bottom", fill="x")
+        body.pack(fill="both", expand=True, pady=6)
+        row = ttk.Frame(auto)
+        row.pack(fill="x")
+        ttk.Button(row, text="Publish all inputs", command=self._publish_all_inputs).pack(side="left")
         self.auto_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(auto, text="Auto-publish every", variable=self.auto_var,
+        ttk.Checkbutton(row, text="Auto-publish every", variable=self.auto_var,
                         command=self._toggle_auto).pack(side="left", padx=(14, 0))
         self.period_var = tk.StringVar(value="1")
-        ttk.Spinbox(auto, from_=0.2, to=3600, increment=0.2, textvariable=self.period_var, width=6).pack(side="left", padx=4)
-        ttk.Label(auto, text="s").pack(side="left")
+        self.period_var.trace_add("write", lambda *_: self._period_changed())
+        ttk.Spinbox(row, from_=MIN_PERIOD, to=MAX_PERIOD, increment=0.2, textvariable=self.period_var,
+                    width=6).pack(side="left", padx=4)
+        ttk.Label(row, text="s").pack(side="left")
         self.simulate_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(auto, text="Simulate changing values", variable=self.simulate_var).pack(side="left", padx=(14, 0))
+        ttk.Checkbutton(row, text="Simulate values", variable=self.simulate_var,
+                        command=self._toggle_simulate).pack(side="left", padx=(14, 0))
+        self.auto_hint = ttk.Label(auto, text="", foreground=MUTED, wraplength=760)
+        self.auto_hint.pack(anchor="w", pady=(6, 0))
         self.policy_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(auto, text="Respect telemetry policy", variable=self.policy_var,
-                        command=self._sync_session_options).pack(side="left", padx=(14, 0))
+                        command=self._sync_session_options).pack(anchor="w", pady=(6, 0))
+        self._update_auto_hint()
+        frame.bind("<Configure>", lambda e: [label.configure(wraplength=max(200, e.width - 40))
+                                             for label in (self.action_hint, self.auto_hint)])
         self._on_tag_selected()
         return frame
 
@@ -1350,10 +1489,12 @@ class EmulatorApp:
         self.echo_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(modes, text="After applying, report the new output value as telemetry",
                         variable=self.echo_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(modes, text="Without it, SCADALGERIA shows the commanded value even when an override was applied.",
+                  foreground=MUTED).grid(row=6, column=0, columnspan=2, sticky="w", padx=(24, 0))
         ttk.Label(modes, text="Invalid commands (expired, not confirmed, unknown or Input tag, wrong value type) always "
                               "get a failure result. A repeated command Id gets its first result again and is never "
                               "applied twice.", foreground=MUTED, wraplength=760
-                  ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                  ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         columns = ("time", "outcome", "address", "value", "applied", "result", "delivery", "bytes", "detail", "id")
         table = ttk.Frame(frame)
@@ -1431,8 +1572,11 @@ class EmulatorApp:
 
     def _apply_config(self, config: EmulatorConfig, origin: str, path: Path | None, connect: bool) -> None:
         self._stop_session()
+        self.edit_tags = []  # an unfinished edit belongs to the old configuration
+        self.waiting.clear()
         self.config, self.config_origin, self.config_path = config, origin, path
         self.inputs = [t for t in config.tags if t.direction == "Input"]
+        self._update_auto_hint()
         self._populate_summary()
         self._refresh_tags()
         self.log("ok", f"Configuration loaded from {origin}: {config.connection_name or 'connection'} "
@@ -1528,6 +1672,8 @@ class EmulatorApp:
             iid = self.iid_by_address.get(tag.address)
             if iid is not None:
                 self.tag_tree.item(iid, values=self._tag_row(tag))
+            if self.edit_tags and tag is self.edit_tags[0] and not self.value_editor.in_use():
+                self.value_editor.set_value(tag.value)  # the editor follows the live value
 
     def _selected_tags(self) -> list[Tag]:
         return [self.tags_by_iid[i] for i in self.tag_tree.selection() if i in self.tags_by_iid]
@@ -1542,7 +1688,9 @@ class EmulatorApp:
         return tags, types.pop(), directions.pop()
 
     def _on_tag_selected(self) -> None:
+        self._leave_edit()  # finish the previous tag's edit first
         tags, data_type, direction = self._uniform_selection()
+        self.edit_tags = tags if data_type else []
         for button in (self.publish_btn, self.report_btn, self.override_btn, self.clear_override_btn):
             button.pack_forget()
         if not tags:
@@ -1564,7 +1712,7 @@ class EmulatorApp:
         self.quality_var.set(QUALITY_NAMES.get(first.quality, "Good"))
         if direction == "Input":
             self.publish_btn.pack(side="left", padx=(0, 6))
-            self.action_hint.configure(text="Publish sends the value and quality to SCADALGERIA as telemetry.")
+            self.action_hint.configure(text=f"{SEND_HINTS.get(data_type, SEND_HINT)} It also stops being simulated.")
         else:
             for button in (self.report_btn, self.override_btn, self.clear_override_btn):
                 button.pack(side="left", padx=(0, 6))
@@ -1574,43 +1722,55 @@ class EmulatorApp:
                      "Set override makes the device apply this value instead of the commanded one (it still "
                      f"reports success with the value it applied). Current override: {override}.")
 
-    def _primary_action(self) -> None:
-        _tags, _data_type, direction = self._uniform_selection()
-        if direction == "Input":
-            self._publish_selected()
-        elif direction == "Output":
-            self._report_selected_outputs()
+    # Input tags: finishing an edit sends it. Output tags: nothing is sent or
+    # overridden until one of their buttons is clicked.
+
+    @staticmethod
+    def _leave_field(event) -> None:
+        if isinstance(event.widget, tk.Misc):  # not the pop-up list of a combobox
+            event.widget.focus_set()
+
+    def _submit_edit(self) -> None:
+        if self.edit_tags and self.edit_tags[0].direction == "Input":
+            self._send_edit()
+
+    def _leave_edit(self) -> None:
+        if self.value_editor.edited():
+            self._submit_edit()
 
     def _read_editor(self) -> Any | None:
         try:
             return self.value_editor.get()
         except ValueError as error:
-            messagebox.showerror(APP_NAME, str(error))
+            self.value_editor.show_error(str(error))
+            self.log("error", f"Value not used: {error}")
+            self._flash(f"Value not used: {error}")
             return None
 
-    def _publish_selected(self) -> None:
-        tags, _data_type, direction = self._uniform_selection()
-        if direction != "Input":
-            return
-        value = self._read_editor()
-        if value is None:
-            return
-        quality = QUALITY_BY_NAME[self.quality_var.get()]
-        for tag in tags:
-            tag.value, tag.quality = value, quality
-        self._update_tag_rows(tags)
-        self._publish(tags)
+    def _publish_again(self) -> None:
+        if self.value_editor.edited():
+            self._send_edit()
+        else:
+            self._publish(self.edit_tags)
 
-    def _report_selected_outputs(self) -> None:
-        tags, _data_type, direction = self._uniform_selection()
-        if direction != "Output":
+    def _quality_changed(self) -> None:
+        """Only the quality changes: several selected tags keep their own values."""
+        if not self.edit_tags or self.edit_tags[0].direction != "Input":
             return
-        value = self._read_editor()
+        for tag in self.edit_tags:
+            tag.quality = QUALITY_BY_NAME[self.quality_var.get()]
+        self._publish_again()
+
+    def _send_edit(self) -> None:
+        """Give the edited value and quality to the selected tags and publish them."""
+        tags = self.edit_tags
+        value = self._read_editor() if tags else None
         if value is None:
             return
-        quality = QUALITY_BY_NAME[self.quality_var.get()]
         for tag in tags:
-            tag.value, tag.quality = value, quality
+            tag.value, tag.quality = value, QUALITY_BY_NAME[self.quality_var.get()]
+            tag.held = tag.direction == "Input"
+        self.value_editor.set_value(value)
         self._update_tag_rows(tags)
         self._publish(tags)
 
@@ -1639,27 +1799,36 @@ class EmulatorApp:
         self.log("info", f"Override cleared on {len(tags)} output tag(s): commands apply the commanded value")
 
     def _publish_all_inputs(self) -> None:
+        self._leave_edit()
         if self.config:
             self._publish(self.inputs)
 
-    def _publish(self, tags: list[Tag]) -> bool:
+    def _publish(self, tags: list[Tag], keep: bool = True) -> bool:
+        """Send the tags. keep: when the policy holds them back, send them later (auto-publish has its next round)."""
         if not tags:
             self.log("info", "This connection has no Input tags to publish")
             return False
         if self.session is None or not self.session.ready.is_set():
-            self.log("error", "Not online: wait for the Online state before publishing")
-            self._flash("Not online yet")
+            self.log("error", "Not sent: not online. The value is kept; publish it again in the Online state")
+            self._flash("Not sent: not online")
             return False
+        addresses = {t.address for t in tags}
+        tags = [t for t in self.waiting.values() if t.address not in addresses] + tags
         try:
             batches, size = self.session.publish_tags(tags)
         except RateLimited as error:
+            keep = keep and len(tags) <= self.session.config.max_frames_per_batch
+            if keep:
+                self.waiting.update((t.address, t) for t in tags)
             if time.monotonic() - self.last_rate_log > 5:  # one line per 5 s keeps the log readable
                 self.last_rate_log = time.monotonic()
-                self.log("error", f"Not sent: {error}")
+                self.log("info" if keep else "error",
+                         f"Not sent: {error}" + (". Sent automatically as soon as the policy allows" if keep else ""))
             return False
         except Exception as error:
             self.log("error", f"Publish failed: {error}")
             return False
+        self.waiting.clear()
         stamp = time.strftime("%H:%M:%S")
         for tag in tags:
             tag.last_update = stamp
@@ -1678,19 +1847,42 @@ class EmulatorApp:
         if self.auto_var.get():
             self._auto_tick()
 
+    def _toggle_simulate(self) -> None:
+        if self.simulate_var.get():
+            for tag in self.inputs:
+                tag.held = False
+        self._update_auto_hint()
+
+    def _period_changed(self) -> None:
+        self._update_auto_hint()
+        period = parse_period(self.period_var.get())
+        if self.auto_job and period:  # use the new period now, not after the old one ends
+            self.root.after_cancel(self.auto_job)
+            self.auto_job = self.root.after(int(period * 1000), self._auto_tick)
+
+    def _update_auto_hint(self) -> None:
+        period = parse_period(self.period_var.get())
+        fastest = fastest_period(self.config, len(self.inputs)) if self.config else MIN_PERIOD
+        if period is None:
+            text = f"Enter a period from {MIN_PERIOD:g} to {MAX_PERIOD:g} seconds."
+        elif period < fastest:
+            text = f"Too fast for the telemetry policy: use {fastest:g} s or more, or some values are not sent."
+        elif self.simulate_var.get():
+            text = "Simulated values change on every auto-publish. A value you set yourself stays until you tick Simulate values again."
+        else:
+            text = "Auto-publish sends the current value of every Input tag."
+        self.auto_hint.configure(text=text, foreground=MUTED if period and period >= fastest else ERROR)
+
     def _auto_tick(self) -> None:
         self.auto_job = None
         if not self.auto_var.get():
             return
-        try:
-            period = max(0.2, float(self.period_var.get()))
-        except ValueError:
-            period = 1.0
+        period = parse_period(self.period_var.get()) or 1.0
         if self.inputs and self.session and self.session.ready.is_set():
             if self.simulate_var.get():
-                for tag in self.inputs:
+                for tag in (t for t in self.inputs if not t.held):
                     tag.value = coerce_value(tag.data_type, self.simulator.next_value(tag))
-            self._publish(self.inputs)
+            self._publish(self.inputs, keep=False)
         self.auto_job = self.root.after(int(period * 1000), self._auto_tick)
 
     # -- connection ----------------------------------------------------------
@@ -1768,6 +1960,8 @@ class EmulatorApp:
     def _heartbeat_tick(self) -> None:
         session = self.session
         if session is not None:
+            if self.waiting and session.ready.is_set() and (not session.enforce_policy or session.bucket.available() >= 1):
+                self._publish(list(self.waiting.values()))
             try:
                 if session.heartbeat_if_due():
                     self.log("info", "Heartbeat sent (an empty telemetry batch keeps the connection online)")
@@ -1865,15 +2059,14 @@ class EmulatorApp:
     # -- status / log ----------------------------------------------------------
 
     def _set_state(self, state: str, text: str) -> None:
-        self.state = state
+        self.state, self.state_detail = state, text
         self.status_dot.configure(fg=STATE_COLORS.get(state, STATE_COLORS[State.NO_CONFIG]))
         self.state_label.configure(text=state)
         self.status_text.configure(text=text)
 
     def _flash(self, text: str) -> None:
-        previous = self.status_text.cget("text")
         self.status_text.configure(text=text)
-        self.root.after(1500, lambda: self.status_text.configure(text=previous))
+        self.root.after(1500, lambda: self.status_text.configure(text=self.state_detail))
 
     def log(self, level: str, text: str) -> None:
         widget = self.log_text

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import queue
+import random
 import re
 import ssl
 import time
@@ -252,14 +253,14 @@ def test_boolean_rejects_other_values(raw):
 
 
 @pytest.mark.parametrize("raw, expected", [
-    (5, 5), (-7, -7), ("42", 42), (" 3 ", 3), (4.0, 4), ("1e3", 1000), (2 ** 53, 2 ** 53),
+    (5, 5), (-7, -7), ("42", 42), (" 3 ", 3), (4.0, 4), ("1e3", 1000), (2 ** 53 - 1, 2 ** 53 - 1),
 ])
 def test_integer_values(raw, expected):
     value = emu.coerce_value("Integer", raw)
     assert value == expected and isinstance(value, int)
 
 
-@pytest.mark.parametrize("raw", [True, 1.5, "abc", "nan", "inf", 2 ** 53 + 2, -(2 ** 53) - 2])
+@pytest.mark.parametrize("raw", [True, 1.5, "abc", "nan", "inf", 2 ** 53, -(2 ** 53)])
 def test_integer_rejects_other_values(raw):
     with pytest.raises(ValueError):
         emu.coerce_value("Integer", raw)
@@ -305,6 +306,31 @@ def test_json_values():
     assert emu.coerce_value("Json", [1, "x"]) == '[1,"x"]'
     with pytest.raises(ValueError, match="valid JSON"):
         emu.coerce_value("Json", "{broken")
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("5", "object or array"), ('"text"', "object or array"), ("null", "object or array"),
+    ('{"a": 1, "a": 2}', "repeat a property"), ('{"a": NaN}', "finite"), ('{"a": 1e999}', "finite"),
+    ("[" * 33 + "]" * 33, "32 levels"), ("[" * 30_000 + "]" * 30_000, "32 levels"),
+    (json.dumps([0] * 4096), "4096 values"), (json.dumps(["x" * 8193]), "8192 characters"),
+    (json.dumps({"x" * 8193: 1}), "8192 characters"), (json.dumps(["x" * 8000] * 9), "65536 bytes"),
+])
+def test_json_that_scadalgeria_would_discard_is_rejected(raw, expected):
+    with pytest.raises(ValueError, match=expected):
+        emu.coerce_value("Json", raw)
+
+
+def test_json_at_the_limits_is_accepted():
+    for raw in ("[" * 32 + "]" * 32, json.dumps([0] * 4095), json.dumps(["x" * 8192])):
+        assert emu.coerce_value("Json", raw) == raw
+
+
+def test_string_length_is_limited_as_scadalgeria_counts_it():
+    emoji = chr(0x1F600)
+    assert emu.coerce_value("String", "x" * 8192) and emu.coerce_value("String", emoji * 4096)
+    for text in ("x" * 8193, emoji * 4097):
+        with pytest.raises(ValueError, match="8192 characters"):
+            emu.coerce_value("String", text)
 
 
 @pytest.mark.parametrize("data_type, value, frame", [
@@ -676,11 +702,47 @@ def test_token_bucket_allows_the_burst_then_refills():
     with mock.patch.object(emu.time, "monotonic", side_effect=lambda: clock[0]):
         bucket = emu.TokenBucket(rate=2, burst=3)
         assert [bucket.try_take() for _ in range(4)] == [True, True, True, False]
-        clock[0] = 0.5
+        clock[0] = 0.5 + bucket.MARGIN
         assert bucket.available() == pytest.approx(1.0)
         assert bucket.try_take() is True and bucket.try_take() is False
         clock[0] = 100.0
         assert bucket.available() == 3
+
+
+def test_a_connection_closed_while_subscribing_names_the_missing_scope():
+    session, _published, _events = make_session()
+    session._set_state(emu.State.SUBSCRIBING, "")
+    session._on_disconnect(session.client, None, None, "closed", None)
+    assert "'Read commands' scope" in session.lost_reason and session.fatal is None
+
+
+def test_no_batch_reaches_scadalgeria_over_its_limit():
+    """Replays the server's bucket (whole tokens per second) with network delays of 30 to 200 ms."""
+    rng = random.Random(1)
+    clock = [0.0]
+    with mock.patch.object(emu.time, "monotonic", side_effect=lambda: clock[0]):
+        bucket = emu.TokenBucket(rate=1, burst=3)
+        tokens, refilled, arrival, sent = 3, None, 0.0, 0
+        while clock[0] < 2000:
+            clock[0] += rng.choice((0.05, 0.3, 1.0, 1.01, 5.0))
+            if not bucket.try_take():
+                continue
+            arrival = max(arrival, clock[0] + rng.uniform(0.03, 0.2))
+            refilled = arrival if refilled is None else refilled
+            whole = int(arrival - refilled)
+            tokens, refilled = min(3, tokens + whole), refilled + whole
+            assert tokens >= 1, f"discarded at {arrival:.2f} s"
+            tokens, sent = tokens - 1, sent + 1
+    assert sent > 1000
+
+
+def test_publishing_every_second_is_never_held_back():
+    clock = [0.0]
+    with mock.patch.object(emu.time, "monotonic", side_effect=lambda: clock[0]):
+        bucket = emu.TokenBucket(rate=1, burst=3)
+        for _ in range(500):
+            assert bucket.try_take()
+            clock[0] += 1.0
 
 
 def test_fatal_connack_codes_stop_instead_of_retrying():

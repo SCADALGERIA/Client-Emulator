@@ -10,7 +10,7 @@
 A desktop app that behaves like a real device on a SCADALGERIA connection. Load the configuration file you downloaded from SCADALGERIA and it connects on its own. Then you can:
 
 - see every **tag** of the connection, Input and Output,
-- set and publish **Input** values of every data type, one at a time, all together, or on a timer with simulated values,
+- change **Input** values of every data type and see them sent at once, or publish them all on a timer with simulated values,
 - receive **commands** for **Output** tags and choose the answer: **apply**, **refuse** with a reason, or **do not reply**,
 - report the actual **output value** back, or make the device apply an **override** value instead of the commanded one,
 - watch **live metrics**: throughput, round-trip time, command delivery time, packet sizes, totals and the connection state.
@@ -51,12 +51,10 @@ The first start installs uv for your user only (no admin rights) and downloads P
 
 ### 1. Prepare SCADALGERIA
 
-| | Step |
-|---|---|
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/connections-dark.svg"><img src="docs/icons/connections-light.svg" width="20" height="20" alt="Connections"></picture> | **Studio → Connections →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Add connection**: create the connection for this device. |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/tag-dark.svg"><img src="docs/icons/tag-light.svg" width="20" height="20" alt="Tag"></picture> | **Studio → Explorer →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **New tag**: create the tags the device publishes (**Input**) and receives (**Output**), each on this connection. |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/api-keys-dark.svg"><img src="docs/icons/api-keys-light.svg" width="20" height="20" alt="API keys"></picture> | **Administration → Access → API keys →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" alt=""></picture> **Create API key**: choose the connection and tick **Send telemetry**, **Read commands** and **Acknowledge commands**. |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/copy-firmware-dark.svg"><img src="docs/icons/copy-firmware-light.svg" width="20" height="20" alt="Copy firmware configuration"></picture> | **Studio → Connections →** select the connection **→ Copy firmware configuration →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/download-dark.svg"><img src="docs/icons/download-light.svg" width="20" height="20" alt=""></picture> **Download JSON**. The file `scadalgeria-firmware.json` already contains the API key. |
+1. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/connections-dark.svg"><img src="docs/icons/connections-light.svg" width="20" height="20" align="absmiddle" alt="Connections"></picture> **Studio → Connections →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Add connection**: create the connection for this device.
+2. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/tag-dark.svg"><img src="docs/icons/tag-light.svg" width="20" height="20" align="absmiddle" alt="Tag"></picture> **Studio → Explorer →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **New tag**: create the tags the device publishes (**Input**) and receives (**Output**), each on this connection.
+3. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/api-keys-dark.svg"><img src="docs/icons/api-keys-light.svg" width="20" height="20" align="absmiddle" alt="API keys"></picture> **Administration → Access → API keys →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/add-dark.svg"><img src="docs/icons/add-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Create API key**: choose the connection and tick **Send telemetry**, **Read commands** and **Acknowledge commands**.
+4. <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/copy-firmware-dark.svg"><img src="docs/icons/copy-firmware-light.svg" width="20" height="20" align="absmiddle" alt="Copy firmware configuration"></picture> **Studio → Connections →** select the connection **→ Copy firmware configuration →** <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/download-dark.svg"><img src="docs/icons/download-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Download JSON**. The file `scadalgeria-firmware.json` already contains the API key.
 
 > [!WARNING]
 > `scadalgeria-firmware.json` contains the device's API key: anyone who has the file can connect as this device. Keep it private. Never commit it, share it or copy it to a public place. If it leaks, delete the API key in SCADALGERIA, create a new one and download the configuration again.
@@ -67,7 +65,7 @@ Any of these works, and each one connects straight away:
 
 - **Do nothing.** At start-up the emulator loads the newest valid `scadalgeria-firmware*.json` from your **Downloads** folder (or the current folder).
 - Click **Open JSON…** (it opens in Downloads).
-- Click <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/copy-dark.svg"><img src="docs/icons/copy-light.svg" width="20" height="20" alt=""></picture> **Copy** in SCADALGERIA, then **Paste** in the emulator.
+- Click <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/copy-dark.svg"><img src="docs/icons/copy-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Copy** in SCADALGERIA, then **Paste** in the emulator.
 - Give the path: `./run.sh path/to/scadalgeria-firmware.json` (Windows: `run.bat path\to\scadalgeria-firmware.json`).
 
 The **Configuration** panel shows the connection, project and API key names, the broker, and how many tags of each direction and data type the file contains. The API key itself is never shown or logged.
@@ -76,25 +74,28 @@ Loading another file disconnects and switches to it. **Reload file** reads the s
 
 ### 3. Drive inputs and outputs (Tags tab)
 
-Select a tag. The editor below the list matches its data type:
+Select an **Input** tag and change its value. It is sent as soon as you finish:
 
-| Data type | Editor |
-|---|---|
-| Boolean | **true** / **false**, and **Toggle** |
-| Integer | Whole-number field with up and down arrows |
-| Float | Number field with up and down arrows |
-| String | Text field |
-| DateTime | ISO-8601 UTC field and a **Now** button |
-| Json | Multi-line field and a **Format** button; the JSON must be valid |
+| Data type | Editor | Sent when you |
+|---|---|---|
+| Boolean | **true** / **false**, and **Toggle** | click |
+| Integer, Float | Number field with up and down arrows | press **Enter** or click outside the field |
+| String | Text field | press **Enter** or click outside the field |
+| DateTime | ISO-8601 UTC field and a **Now** button | press **Enter**, click **Now** or click outside the field |
+| Json | Multi-line field and a **Format** button | click **Format** or outside the field |
 
-Pick a **Quality** (Good, Uncertain, Bad), then:
+Json must be an object or array. **Escape** restores the previous value. An invalid value is explained under the field and is not sent. Changing the **Quality** (Good, Uncertain, Bad) sends the value again with the new quality.
+
+An **Output** tag belongs to SCADALGERIA, so editing it sends nothing until you click a button:
 
 | Selected tag | Buttons |
 |---|---|
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/input-dark.svg"><img src="docs/icons/input-light.svg" width="20" height="20" alt=""></picture> **Input** | **Publish** sends the value as telemetry. |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/output-dark.svg"><img src="docs/icons/output-light.svg" width="20" height="20" alt=""></picture> **Output** | **Report output value** sends the value as the device's actual output state. **Set override** makes the device apply this value instead of the commanded one, and still report success with the value it applied. **Clear override** goes back to applying the commanded value. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/input-dark.svg"><img src="docs/icons/input-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Input** | **Publish again** sends the current value once more. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/output-dark.svg"><img src="docs/icons/output-light.svg" width="20" height="20" align="absmiddle" alt=""></picture> **Output** | **Report output value** sends the value as the device's actual output state. **Set override** makes the device apply this value instead of the commanded one, and still report success with the value it applied. **Clear override** goes back to applying the commanded value. |
 
-Select several tags of the same data type and direction to set them together. **Publish all inputs** sends every Input. **Auto-publish every _n_ s** repeats it, and **Simulate changing values** toggles Booleans, moves Floats along a wave and counts Integers.
+Select several tags of the same data type and direction to set them together.
+
+**Publish all inputs** sends every Input, and **Auto-publish every _n_ s** repeats it. With **Simulate values** on, each round toggles Booleans, moves Floats along a wave and counts Integers. A value you set yourself goes out at once and then stays: that tag is no longer simulated until you tick **Simulate values** again. If the period is too short for the telemetry policy, the shortest one that works is shown.
 
 ### 4. Choose how commands are answered (Commands tab)
 
@@ -104,7 +105,7 @@ Select several tags of the same data type and direction to set them together. **
 | **Refuse and send a failure result with this reason** | Changes nothing and sends failure with your reason | Failed, with your reason |
 | **Do not reply (send no result)** | Changes nothing and sends nothing | Unknown, once the command expires |
 
-**After applying, report the new output value as telemetry** is on by default. Every received command is listed with its outcome, commanded and applied values, whether a result was sent, delivery time and packet sizes.
+**After applying, report the new output value as telemetry** is on by default. Keep it on when you use an override: SCADALGERIA shows the commanded value until the device reports another one. Every received command is listed with its outcome, commanded and applied values, whether a result was sent, delivery time and packet sizes.
 
 ## Every state, nothing hidden
 
@@ -185,15 +186,15 @@ What SCADALGERIA does with every message is described in the [Examples README](h
 | `Command subscription refused` | The key lacks the **Read commands** scope. |
 | `service busy, or … cooldown` | Wait: the emulator retries by itself. |
 | *Connection closed by SCADALGERIA or the network* right after another device connects | Only one client per connection: the newest one takes over. |
-| `Not sent: the telemetry policy allows …` | You publish faster than the policy allows. Raise the auto-publish period. |
-| `run.sh: Permission denied` | Run `sh run.sh`, or `chmod +x run.sh` once. |
+| `Not sent: the telemetry policy allows …` | You publish faster than the policy allows. A single change is sent automatically as soon as the policy allows. For **Auto-publish**, raise the period to the value shown below it. |
+| Values are published but the tag does not change | SCADALGERIA acknowledges a batch, then discards all of it if one value is outside its tag's engineering range, if a tag was changed or removed since the file was downloaded, or if this computer's clock is wrong by more than 60 s. |
 | `Cannot open a window` (Linux) | Start it from a desktop session, not a bare SSH shell. |
 
 A broker acknowledgement means the packet was received. To confirm that a value was accepted, look at the tag in SCADALGERIA.
 
 ## Run the tests
 
-The unit tests check the configuration file rules, values for every data type, packet encoding, the three command answers and the override, and the metrics. They need no broker and no window:
+The tests check the configuration file rules, values for every data type, packet encoding, command answers, metrics, and what the Tags tab sends when you use it. They need no broker. The window tests are skipped when there is no display.
 
 ```bash
 uv run --group test pytest
@@ -201,4 +202,4 @@ uv run --group test pytest
 
 ## Privacy
 
-The configuration file contains the API key. Keep it private and delete copies you no longer need. The emulator uses the key only as the MQTT password: it never shows, logs or saves it. The screenshots use a local test broker and placeholder names.
+The configuration file contains the API key. Keep it private and delete copies you no longer need. The emulator uses the key only as the MQTT password: it never shows, logs or saves it. The screenshots show the real SCADALGERIA address and telemetry policy, with placeholder names, a local test broker and a simulated network delay.
