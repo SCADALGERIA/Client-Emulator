@@ -17,6 +17,8 @@ A desktop app that behaves like a real device on a SCADALGERIA connection. Load 
 
 Use it to check that a connection, its API key and its tags work end to end before you write firmware.
 
+[SCADALGERIA](https://scadalgeria.com) is a cloud SCADA and Industrial IoT platform for real-time supervision and control, and it is live: [create your workspace](https://app.scadalgeria.com/auth/register) · [open the app](https://app.scadalgeria.com) · [read the documentation](https://docs.scadalgeria.com).
+
 ![Client Emulator: tags, value editor and live metrics](docs/screenshot.png)
 
 ![Client Emulator: command answers and outcomes](docs/screenshot-commands.png)
