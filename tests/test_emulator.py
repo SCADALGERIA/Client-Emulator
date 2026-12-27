@@ -295,9 +295,15 @@ def test_datetime_values_are_normalized_to_utc(raw, expected):
     assert emu.coerce_value("DateTime", raw) == expected
 
 
-def test_datetime_rejects_other_values():
+@pytest.mark.parametrize("raw", ["yesterday", "0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"])
+def test_datetime_rejects_other_values(raw):
     with pytest.raises(ValueError):
-        emu.coerce_value("DateTime", "yesterday")
+        emu.coerce_value("DateTime", raw)
+
+
+@pytest.mark.parametrize("text", ["[" * 200_000, '{"schema": ' + "9" * 5_000 + "}"])
+def test_extreme_json_is_refused_with_a_message(text):
+    assert "not a valid JSON file" in config_error(text)
 
 
 def test_json_values():
@@ -634,9 +640,9 @@ def test_policy_rate_limit_is_counted_and_can_be_disabled():
     session.ready.set()
     tag = session.config.tags[:1]
     session.publish_tags(tag)
-    with pytest.raises(emu.RateLimited, match="burst 1"):
+    with pytest.raises(emu.RateLimited, match="burst 1") as caught:
         session.publish_tags(tag)
-    assert session.metrics.rate_limited == 1
+    assert caught.value.sent == 0 and session.metrics.rate_limited == 1
     session.enforce_policy = False
     session.publish_tags(tag)
     assert len(published) == 2
@@ -743,6 +749,59 @@ def test_publishing_every_second_is_never_held_back():
         for _ in range(500):
             assert bucket.try_take()
             clock[0] += 1.0
+
+
+CONNACK, PUBLISH, SUBSCRIBE = 0x20, 0x30, 0x80
+
+
+def use_real_client(session) -> mock.Mock:
+    """Undo make_session's fake publish: the real MQTT client then writes to the returned fake socket."""
+    del session.client.publish
+    socket = session.client._sock = mock.Mock()
+    socket.send.side_effect = len
+    session.ready.set()
+    return socket
+
+
+def written(socket: mock.Mock) -> list[int]:
+    """The type of every packet written to the socket since the last call."""
+    types = [call.args[0][0] & 0xF0 for call in socket.send.call_args_list]
+    socket.send.reset_mock()
+    return types
+
+
+def test_publishing_leaves_the_socket_to_the_network_thread():
+    session, _published, _events = make_session()
+    socket = use_real_client(session)
+    session.publish_tags(session.config.tags[:1])
+    assert written(socket) == []  # the caller is the window thread
+    session.client.loop_write()
+    assert written(socket) == [PUBLISH]
+
+
+def test_a_new_session_does_not_resend_the_unacknowledged_batches():
+    session, _published, events = make_session()
+    socket = use_real_client(session)
+    for tag in (session.config.tags[0], session.config.tags[1], session.config.tags[0]):
+        session.publish_tags([tag])
+    session.client.loop_write()
+    assert written(socket) == [PUBLISH] * 3
+
+    session.client._messages_reconnect_reset()  # what paho does before it connects again
+    session.client._in_packet.update(command=CONNACK, packet=bytearray(b"\x00\x00"))
+    session.client._handle_connack()
+    session.client.loop_write()
+    assert written(socket) == [SUBSCRIBE]
+    assert [payload for _owner, kind, payload in drain(events) if kind == "unconfirmed"] == [(["in.bool", "in.int"],)]
+
+
+def test_a_dropped_command_result_is_not_reported_as_telemetry():
+    session, _published, events = make_session()
+    use_real_client(session)
+    session._handle_command(command_packet("c1", "out.bool", True))
+    session._on_connect(session.client, None, None, SimpleNamespace(is_failure=False, value=0), None)
+    assert session.client.drop_out_messages() == []
+    assert [kind for _owner, kind, _payload in drain(events)] == ["command", "state"]
 
 
 def test_fatal_connack_codes_stop_instead_of_retrying():

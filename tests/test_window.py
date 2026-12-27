@@ -270,6 +270,39 @@ def test_a_value_held_back_by_the_policy_is_sent_when_it_allows(window, address)
     assert (address, 6.0) not in window.sent()
 
 
+def test_publish_all_over_the_policy_sends_every_value_once(window):
+    # 6 inputs, 2 per batch = 3 batches, and the policy allows one batch at a time.
+    window.session.bucket.tokens = 1.0
+    window.session.bucket.rate = 0.01
+    window.app._publish_all_inputs()
+    first = window.sent()
+    assert len(first) == 2
+    window.tag("in.json").value = '{"a": 1}'  # changes while it waits
+    rest = []
+    for _ in range(2):
+        window.session.bucket.tokens = 1.0
+        window.app._heartbeat_tick()
+        rest += window.sent()
+    assert sorted(address for address, _value in first + rest) == sorted(tag.address for tag in window.app.inputs)
+    assert ("in.json", '{"a": 1}') in rest
+    window.session.bucket.tokens = 1.0
+    window.app._heartbeat_tick()
+    assert window.sent() == []
+
+
+def test_a_value_lost_with_the_connection_is_sent_again(window):
+    window.tag("in.int").value = 4
+    window.app._publish([window.tag("in.int")])
+    assert window.sent() == [("in.int", 4.0)]
+    window.tag("in.int").value = 5
+    window.app.events.put((window.session, "unconfirmed", (["in.int"],)))
+    window.app._drain_events()
+    window.app._heartbeat_tick()
+    assert window.sent() == [("in.int", 5.0)]  # once, with the latest value
+    window.app._heartbeat_tick()
+    assert window.sent() == []
+
+
 # ---------------------------------------------------------------------------
 # Auto-publish
 # ---------------------------------------------------------------------------
@@ -364,6 +397,21 @@ def test_the_next_round_carries_an_output_report_held_back_by_the_policy(auto):
     assert values["out.int"] == 8.0 and "in.int" in values
     auto.session.bucket.tokens = 1.0
     assert "out.int" not in tick(auto)
+
+
+def test_auto_publish_over_the_policy_takes_turns(open_window):
+    window = open_window()  # 6 inputs, 2 per batch
+    window.session.bucket.tokens = 0.0
+    window.session.bucket.rate = 0.01
+    window.app.auto_var.set(True)
+    window.app._toggle_auto()
+    assert window.sent() == []
+    turns = []
+    for _ in range(3):
+        window.session.bucket.tokens = 1.0
+        turns.append(tick(window))
+    assert [len(turn) for turn in turns] == [2, 2, 2]
+    assert {address for turn in turns for address in turn} == {tag.address for tag in window.app.inputs}
 
 
 def test_a_new_period_applies_at_once(auto):

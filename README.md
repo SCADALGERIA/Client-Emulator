@@ -97,7 +97,7 @@ An **Output** tag belongs to SCADALGERIA, so editing it sends nothing until you 
 
 Select several tags of the same data type and direction to set them together.
 
-**Publish all inputs** sends every Input, and **Auto-publish every _n_ s** repeats it. With **Simulate values** on, each round toggles Booleans, moves Floats along a wave and counts Integers. A value you set yourself goes out at once and then stays: that tag is no longer simulated until you tick **Simulate values** again. If the period is too short for the telemetry policy, the shortest one that works is shown.
+**Publish all inputs** sends every Input, and **Auto-publish every _n_ s** repeats it. With **Simulate values** on, each round toggles Booleans, moves Floats along a wave and counts Integers. A value you set yourself goes out at once and then stays: that tag is no longer simulated until you tick **Simulate values** again. If the period is too short for the telemetry policy, the shortest one that works is shown and the tags take turns, so each value is sent less often.
 
 ### 4. Choose how commands are answered (Commands tab)
 
@@ -188,7 +188,8 @@ What SCADALGERIA does with every message is described in the [Examples README](h
 | `Command subscription refused` | The key lacks the **Read commands** scope. |
 | `service busy, or … cooldown` | Wait: the emulator retries by itself. |
 | *Connection closed by SCADALGERIA or the network* right after another device connects | Only one client per connection: the newest one takes over. |
-| `Not sent: the telemetry policy allows …` | You publish faster than the policy allows. A single change is sent automatically as soon as the policy allows. For **Auto-publish**, raise the period to the value shown below it. |
+| `… value(s) were not confirmed before the connection was lost` | The connection dropped before SCADALGERIA acknowledged them. After reconnecting, the emulator sends the newest values of those tags again, within the telemetry policy. |
+| `Not sent: the telemetry policy allows …` | You publish faster than the policy allows. The waiting values are sent automatically, with their newest value, as soon as the policy allows. For **Auto-publish**, raise the period to the value shown below it. |
 | Values are published but the tag does not change | SCADALGERIA acknowledges a batch, then discards all of it if one value is outside its tag's engineering range, if a tag was changed or removed since the file was downloaded, or if this computer's clock is wrong by more than 60 s. |
 | `Cannot open a window` (Linux) | Start it from a desktop session, not a bare SSH shell. |
 

@@ -162,6 +162,8 @@ def parse_configuration(text: str) -> EmulatorConfig:
         root = json.loads(text)
     except json.JSONDecodeError as error:
         raise ConfigError(f"This is not a valid JSON file ({error.msg}, line {error.lineno}). {DOWNLOAD_AGAIN}") from None
+    except (ValueError, RecursionError):  # A number with thousands of digits, or thousands of nested brackets.
+        raise ConfigError(f"This is not a valid JSON file. {DOWNLOAD_AGAIN}") from None
     if not isinstance(root, dict) or root.get("schema") != PROVISIONING_SCHEMA:
         raise ConfigError(f"This is not a SCADALGERIA firmware configuration. {DOWNLOAD_AGAIN}")
     version = root.get("schemaVersion")
@@ -353,7 +355,10 @@ def coerce_value(data_type: str, raw: Any) -> Any:
                 raise ValueError("DateTime expects ISO-8601, for example 2026-12-21T10:00:00Z") from None
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=timezone.utc)
-        return stamp.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        try:
+            return stamp.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        except OverflowError:
+            raise ValueError("DateTime must be between year 1 and year 9999 in UTC") from None
     if data_type == "Json":
         text = raw if isinstance(raw, str) else json.dumps(raw, separators=(",", ":"))
         _check_json(text)
@@ -501,7 +506,11 @@ def decode_packet(payload: bytes, max_bytes: int) -> tuple[int, int, Any]:
 
 
 class RateLimited(RuntimeError):
-    """The local copy of the telemetry policy has no token left."""
+    """The local copy of the telemetry policy has no token left. sent: values published before that."""
+
+    def __init__(self, message: str, sent: int) -> None:
+        super().__init__(message)
+        self.sent = sent
 
 
 class TokenBucket:
@@ -746,6 +755,9 @@ class DeviceSession:
         self.client.on_subscribe = self._on_subscribe
         self.client.on_message = self._on_message
         self.client.on_publish = self._on_publish
+        # With this callback set, publish() from the window only queues the packet and the network
+        # thread writes it: two threads must never write to one TLS socket.
+        self.client.on_socket_register_write = lambda *_args: None
         self.thread = threading.Thread(target=self._run, name="mqtt-session", daemon=True)
 
     # -- lifecycle (network thread) -----------------------------------------
@@ -832,6 +844,14 @@ class DeviceSession:
             else:
                 self.lost_reason = text
             return
+        # Without this, paho sends every unacknowledged batch of the old session at once, far over the
+        # telemetry policy. The window sends the newest values instead. A dropped command result is not
+        # lost: SCADALGERIA delivers the command again and the cached result answers it.
+        unconfirmed = {frame[0]: None for message in client.drop_out_messages()
+                       if message.topic == self.config.topic_telemetry
+                       for frame in decode_packet(message.payload, MAX_PACKET_BYTES)[2][0]}
+        if unconfirmed:
+            self.emit("unconfirmed", list(unconfirmed))
         self._set_state(State.SUBSCRIBING, "Connected; subscribing to the commands topic (QoS 1)")
         result, self.command_mid = client.subscribe(self.config.topic_commands, qos=1)
         if result != mqtt.MQTT_ERR_SUCCESS:
@@ -920,7 +940,7 @@ class DeviceSession:
             if self.enforce_policy and not self.bucket.try_take():
                 self.metrics.rate_limited += 1
                 raise RateLimited(f"the telemetry policy allows {self.config.sustained_batches_per_second:g} batch/s "
-                                  f"(burst {self.config.burst_capacity}); {len(tags) - start} value(s) not sent")
+                                  f"(burst {self.config.burst_capacity}); {len(tags) - start} value(s) waiting", start)
             total += self._publish_batch([build_tag_frame(t) for t in tags[start:start + size]])
             batches += 1
         return batches, total
@@ -1803,8 +1823,8 @@ class EmulatorApp:
         if self.config:
             self._publish(self.inputs)
 
-    def _publish(self, tags: list[Tag], keep: bool = True) -> bool:
-        """Send the tags. keep: when the policy holds them back, send them later (auto-publish has its next round)."""
+    def _publish(self, tags: list[Tag]) -> bool:
+        """Send the tags. What the policy holds back waits, and goes out with its newest value when it allows."""
         if not tags:
             self.log("info", "This connection has no Input tags to publish")
             return False
@@ -1812,32 +1832,34 @@ class EmulatorApp:
             self.log("error", "Not sent: not online. The value is kept; publish it again in the Online state")
             self._flash("Not sent: not online")
             return False
-        addresses = {t.address for t in tags}
-        tags = [t for t in self.waiting.values() if t.address not in addresses] + tags
+        # Waiting tags go first, so every tag gets its turn when there are more than the policy allows.
+        tags = list(self.waiting.values()) + [t for t in tags if t.address not in self.waiting]
         try:
             batches, size = self.session.publish_tags(tags)
         except RateLimited as error:
-            keep = keep and len(tags) <= self.session.config.max_frames_per_batch
-            if keep:
-                self.waiting.update((t.address, t) for t in tags)
+            self.waiting = {t.address: t for t in tags[error.sent:]}
+            self._mark_published(tags[:error.sent])
             if time.monotonic() - self.last_rate_log > 5:  # one line per 5 s keeps the log readable
                 self.last_rate_log = time.monotonic()
-                self.log("info" if keep else "error",
-                         f"Not sent: {error}" + (". Sent automatically as soon as the policy allows" if keep else ""))
+                self.log("info", (f"Published {error.sent} value(s). " if error.sent else "") +
+                         f"Not sent: {error}. Sent automatically as soon as the policy allows")
             return False
         except Exception as error:
             self.log("error", f"Publish failed: {error}")
             return False
         self.waiting.clear()
+        self._mark_published(tags)
+        preview = ", ".join(f"{t.address}={display_value(t.data_type, t.value)}" for t in tags[:4])
+        self.log("ok", f"Published {len(tags)} value(s) in {batches} batch(es), {_fmt_bytes(size)}: "
+                       f"{preview}{' …' if len(tags) > 4 else ''}")
+        return True
+
+    def _mark_published(self, tags: list[Tag]) -> None:
         stamp = time.strftime("%H:%M:%S")
         for tag in tags:
             tag.last_update = stamp
             tag.last_info = "published"
         self._update_tag_rows(tags)
-        preview = ", ".join(f"{t.address}={display_value(t.data_type, t.value)}" for t in tags[:4])
-        self.log("ok", f"Published {len(tags)} value(s) in {batches} batch(es), {_fmt_bytes(size)}: "
-                       f"{preview}{' …' if len(tags) > 4 else ''}")
-        return True
 
     def _toggle_auto(self) -> None:
         if self.auto_job:
@@ -1866,7 +1888,7 @@ class EmulatorApp:
         if period is None:
             text = f"Enter a period from {MIN_PERIOD:g} to {MAX_PERIOD:g} seconds."
         elif period < fastest:
-            text = f"Too fast for the telemetry policy: use {fastest:g} s or more, or some values are not sent."
+            text = f"Too fast for the telemetry policy: use {fastest:g} s or more, or each value is sent less often."
         elif self.simulate_var.get():
             text = "Simulated values change on every auto-publish. A value you set yourself stays until you tick Simulate values again."
         else:
@@ -1882,7 +1904,7 @@ class EmulatorApp:
             if self.simulate_var.get():
                 for tag in (t for t in self.inputs if not t.held):
                     tag.value = coerce_value(tag.data_type, self.simulator.next_value(tag))
-            self._publish(self.inputs, keep=False)
+            self._publish(self.inputs)
         self.auto_job = self.root.after(int(period * 1000), self._auto_tick)
 
     # -- connection ----------------------------------------------------------
@@ -1953,9 +1975,18 @@ class EmulatorApp:
                     self.log(*payload)
                 elif kind == "command":
                     self._on_command(*payload)
+                elif kind == "unconfirmed":
+                    self._send_again(*payload)
         except queue.Empty:
             pass
         self.root.after(50, self._drain_events)
+
+    def _send_again(self, addresses: list[str]) -> None:
+        """The connection was lost before SCADALGERIA confirmed these tags: queue their newest values."""
+        for address in addresses:
+            self.waiting.setdefault(address, self.config.tags_by_address[address])
+        self.log("info", f"{len(addresses)} value(s) were not confirmed before the connection was lost: "
+                         "their newest values are sent again")
 
     def _heartbeat_tick(self) -> None:
         session = self.session
