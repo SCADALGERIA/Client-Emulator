@@ -613,9 +613,10 @@ def build_tls_context(config: EmulatorConfig) -> ssl.SSLContext:
 CONNACK_HINTS = {
     132: "the broker requires MQTT 3.1.1",
     133: "client identifier rejected (empty, longer than 128 bytes, or a persistent session was requested)",
-    134: "the API key in this file was rejected (it may have been replaced). " + DOWNLOAD_AGAIN,
-    135: "not authorized: the API key is revoked or expired, bound to another connection, "
-         "blocked by its IP allowlist, or the connection is disabled",
+    134: "the API key in this file was rejected (the file was edited or damaged). " + DOWNLOAD_AGAIN,
+    135: "not authorized: the API key was replaced, deleted, revoked or has expired, is bound to another "
+         "connection or blocked by its IP allowlist, the connection is disabled, or the workspace has no "
+         "active subscription. If the key was replaced, download the file again",
     136: "service busy, or this connection is in a 60 s cooldown after exceeding the telemetry policy",
 }
 FATAL_CONNACK = (132, 133, 134, 135)
@@ -967,7 +968,7 @@ class DeviceSession:
     #   1. packet unreadable or without an Id  -> Dropped       (no result)
     #   2. Id already answered (redelivery)    -> Repeated      (same result re-sent, output untouched)
     #   3. fails validation                    -> Invalid       (failure result with the reason)
-    #   4. reply mode "Do not reply"           -> Not answered  (no result; SCADALGERIA shows Unknown)
+    #   4. reply mode "Do not reply"           -> Not answered  (no result; outcome not confirmed)
     #   5. reply mode "Refuse"                 -> Refused       (failure result with your reason)
     #   6. tag has an override value           -> Applied (override)  (override applied, success result)
     #   7. otherwise                           -> Applied       (commanded value applied, success result)
@@ -1504,7 +1505,7 @@ class EmulatorApp:
         ttk.Radiobutton(modes, text="Do not reply (send no result)", value=REPLY_IGNORE,
                         variable=self.reply_var, command=self._sync_session_options).grid(row=3, column=0, sticky="w",
                                                                                           pady=(6, 0))
-        ttk.Label(modes, text="SCADALGERIA shows the command as Unknown once it expires.",
+        ttk.Label(modes, text="SCADALGERIA shows \"Command outcome not confirmed\" once it expires.",
                   foreground=MUTED).grid(row=4, column=0, columnspan=2, sticky="w", padx=(24, 0))
         self.echo_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(modes, text="After applying, report the new output value as telemetry",
